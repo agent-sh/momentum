@@ -217,6 +217,13 @@ func TestAFailureIsKeyedByItsOriginAndWords(t *testing.T) {
 		{"claude", "mcp__agent-chrome-bridge__chrome_navigate", "No tab with id: 123456789.", ""},
 		{"claude", "mcp__agent-chrome-bridge__chrome_close_tab", "Error: No tab with id: 123456789.", ""},
 		{"claude", "mcp__agent-chrome-bridge__chrome_new_tab", "Chrome bridge extension is not connected", "mcp:agent-chrome-bridge:chrome bridge extension is not connected"},
+		// Claude Code's result for a REPL job the agent aborted is no failure; a REPL script's own error still is,
+		// and so is another tool's interruption
+		{"claude", "REPL", "Interrupted", ""},
+		{"claude", "REPL", "<tool_use_error>Interrupted</tool_use_error>", ""},
+		{"claude", "REPL", "TypeError: x is not a function", "tool:repl:typeerror: x is not a function"},
+		{"claude", "REPL", "Interrupted while waiting for x", "tool:repl:interrupted while waiting for x"},
+		{"claude", "Agent", "Interrupted", "tool:agent:interrupted"},
 		// Codex: a script's error, its commands under either header, the stdin it writes
 		{"codex", "exec", `Script failed Wall time 0.1 seconds Output: Script error: exec_command failed: CreateProcess { message: "Rejected(rm -f)" }`,
 			"tool:exec:exec_command failed: createprocess { message: Q }"},
