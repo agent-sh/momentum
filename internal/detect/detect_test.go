@@ -217,6 +217,12 @@ func TestAFailureIsKeyedByItsOriginAndWords(t *testing.T) {
 		{"claude", "mcp__agent-chrome-bridge__chrome_navigate", "No tab with id: 123456789.", ""},
 		{"claude", "mcp__agent-chrome-bridge__chrome_close_tab", "Error: No tab with id: 123456789.", ""},
 		{"claude", "mcp__agent-chrome-bridge__chrome_new_tab", "Chrome bridge extension is not connected", "mcp:agent-chrome-bridge:chrome bridge extension is not connected"},
+		// a REPL script that failed to parse is the agent's own mistake, which the REPL refused and explained; a
+		// script that ran and threw still is a failure
+		{"claude", "REPL", "Syntax error, so nothing ran", ""},
+		{"claude", "REPL", "<tool_use_error>Syntax error, so nothing ran</tool_use_error>", ""},
+		{"claude", "REPL", `The script did not run: it failed to parse at line 7:27 Expected ")" but found "each"`, ""},
+		{"claude", "REPL", "Nothing ran: it would overwrite a name that is already taken here", "tool:repl:nothing ran: it would overwrite a name that is already taken here"},
 		// Codex: a script's error, its commands under either header, the stdin it writes
 		{"codex", "exec", `Script failed Wall time 0.1 seconds Output: Script error: exec_command failed: CreateProcess { message: "Rejected(rm -f)" }`,
 			"tool:exec:exec_command failed: createprocess { message: Q }"},
