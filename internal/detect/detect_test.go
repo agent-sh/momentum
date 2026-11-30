@@ -217,6 +217,10 @@ func TestAFailureIsKeyedByItsOriginAndWords(t *testing.T) {
 		{"claude", "mcp__agent-chrome-bridge__chrome_navigate", "No tab with id: 123456789.", ""},
 		{"claude", "mcp__agent-chrome-bridge__chrome_close_tab", "Error: No tab with id: 123456789.", ""},
 		{"claude", "mcp__agent-chrome-bridge__chrome_new_tab", "Chrome bridge extension is not connected", "mcp:agent-chrome-bridge:chrome bridge extension is not connected"},
+		// a REPL script's write the rulebook reviewer held is no failure; the REPL's other errors still are
+		{"claude", "REPL", "Error: write /h/u/.claude/projects/p/memory/note.md: rulebook: a reviewer checked this memory note against the conversation and could not confirm it (round 1): The quote widens the scope.", ""},
+		{"claude", "REPL", "Error: write /h/u/.claude/projects/p/memory/note.md: rulebook: a reviewer checked this memory note against the conversation and could not confirm it (round 2): It calls a choice a ruling.", ""},
+		{"claude", "REPL", "Error: write /h/u/a.txt: EACCES: permission denied", "tool:repl:error: write P: eacces: permission denied"},
 		// Codex: a script's error, its commands under either header, the stdin it writes
 		{"codex", "exec", `Script failed Wall time 0.1 seconds Output: Script error: exec_command failed: CreateProcess { message: "Rejected(rm -f)" }`,
 			"tool:exec:exec_command failed: createprocess { message: Q }"},
