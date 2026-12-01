@@ -676,7 +676,8 @@ func harnessName(h string) string {
 
 var (
 	// hookRe is a hook that blocked a call: Claude Code's "PreToolUse:TOOL hook error: ", then what the hook said.
-	hookRe = regexp.MustCompile(`(?is)^pretooluse:\S+ hook error:\s*(.*)`)
+	// A call a REPL script makes gets the denial behind "Permission denied for TOOL: ".
+	hookRe = regexp.MustCompile(`(?is)^(?:permission denied for \S+:\s*)?pretooluse:\S+ hook error:\s*(.*)`)
 	// hookNameRe is how a hook's message names it: Claude Code's brackets around the hook's command, or a name of
 	// the hook's own, lower case (a dashed word, or a word and guard or gate). A message's first words that end in a
 	// colon ("Error: ", "Command blocked: ") name no hook.

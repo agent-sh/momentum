@@ -147,6 +147,11 @@ func TestAFailureIsKeyedByItsOriginAndWords(t *testing.T) {
 		{"claude", "Bash", "PreToolUse:Bash hook error: Error: the command touches main", "guard:hook:error: the command touches main"},
 		{"claude", "Bash", "PreToolUse:Bash hook error: Command blocked: the command touches main", "guard:hook:command blocked: the command touches main"},
 		{"claude", "Bash", "PreToolUse:Bash hook error: the command was blocked: it touches main", "guard:hook:the command was blocked: it touches main"},
+		// a REPL script's inner call: Claude Code puts "Permission denied for TOOL: " before the hook's deny
+		{"claude", "Bash", "Permission denied for Bash: PreToolUse:Bash hook error: deep-scan guard: `find /` reads every disk",
+			"guard:deep-scan-guard:Q reads every disk"},
+		{"claude", "Bash", "Permission denied for Bash: PreToolUse:Bash hook error: the stop rule held this command once, before it ran.\n- a past note",
+			"guard:hook:the stop rule held this command once, before it ran"},
 		// the harness's own refusals, by their kind
 		{"claude", "Bash", "This agent is isolated in the worktree /w/a, but this command names git in a form too complex",
 			"harness:claude:this agent is isolated in the worktree P, but this command names git in a form"},
