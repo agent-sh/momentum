@@ -47,8 +47,12 @@ func (s *Ship) outgoingRequest(ctx context.Context, p Package) (outgoingRequest,
 		return outgoingRequest{}, nil
 	}
 	ctx = s.gitContext(shipContext(ctx, p.Case))
-	if _, err := s.Gate.Repository(ctx, p.Dir); err != nil {
+	target, err := s.Gate.Repository(ctx, p.Dir)
+	if err != nil {
 		return outgoingRequest{}, err
+	}
+	if !strings.EqualFold(target.Repo, p.Repo) {
+		return outgoingRequest{}, refused("the outgoing checkout no longer names %s", p.Repo)
 	}
 	const fields = "url,state,headRefOid,baseRefName"
 	var matches []outgoingRequest
@@ -322,8 +326,11 @@ func (s *Ship) recoverTransition(ctx context.Context, c store.Case) error {
 // clone remains available through the last request lookup, even if building the successor failed.
 func (s *Ship) finishReplacement(ctx context.Context, c store.Case, t packageTransition) (Package, error) {
 	p, ok, err := s.Load(c.ID)
-	if err != nil || !ok {
+	if err != nil {
 		return p, err
+	}
+	if !ok {
+		return p, refused("the outgoing package record is missing during replacement")
 	}
 	if p.Generation == t.Old.Generation {
 		if err = s.authority(ctx, c.ID); err != nil {
