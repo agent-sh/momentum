@@ -140,6 +140,65 @@ func TestKimiHeadlessPromptIsNotTheOwners(t *testing.T) {
 	}
 }
 
+// Kimi Code 2.5.2 writes external history as unnumbered turn.prompt records.
+// Subsequent prompts and steers in that session still belong to the live client.
+func TestKimiExternalSessionImport(t *testing.T) {
+	for _, origin := range []string{"claude-code", "codex"} {
+		t.Run(origin, func(t *testing.T) {
+			home := t.TempDir()
+			path := filepath.Join(home, ".kimi-code", "sessions", "fixture", "ses_shared", "agents", "main", "wire.jsonl")
+			copied := kimiPrompt("marker-7f3a copied")
+			copied["agentId"] = "main"
+			writeJSONLines(t, path, copied, kimiRecord("turn.ended", map[string]any{}))
+			st := openStore(t)
+			src := transcripts(home)
+			// Seed a cursor and an owner row with the attribution of version 1.
+			kimiState(t, path, `{"version":2,"lastPrompt":"marker-7f3a copied"}`)
+			ingest(t, src, st)
+			cursors, err := st.FileCursors(context.Background(), src.Name())
+			if err != nil {
+				t.Fatal(err)
+			}
+			cur := cursors[path]
+			var state map[string]any
+			if err := json.Unmarshal(cur.State, &state); err != nil {
+				t.Fatal(err)
+			}
+			state["Rule"] = 1
+			cur.State, _ = json.Marshal(state)
+			if _, _, err := st.PutFiles(context.Background(), []store.FileWrite{{Cursor: cur}}); err != nil {
+				t.Fatal(err)
+			}
+			kimiState(t, path, `{"version":2,"lastPrompt":"marker-7f3a copied","custom":{"imported_from":"`+origin+`","imported_source_id":"shared"}}`)
+			ingest(t, src, st)
+			if got := ownerTexts(t, st); len(got) != 0 {
+				t.Fatalf("copied prompts credited to owner: %v", got)
+			}
+			found := false
+			for _, event := range all(t, st, "transcripts") {
+				if event.Summary == "marker-7f3a copied" && event.Actor == store.ActorHarness && strings.Contains(event.Meta, "imported from "+origin) {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatal("missing the imported prompt and its source")
+			}
+			live := kimiPrompt("marker-7f3a resumed")
+			live["turnId"] = 2
+			steer := kimiPrompt("marker-7f3a steered")
+			steer["type"] = "turn.steer"
+			appendJSONLines(t, path, live, steer)
+			ingest(t, src, st)
+			if got := ownerTexts(t, st); !slices.Equal(got, []string{"marker-7f3a resumed", "marker-7f3a steered"}) {
+				t.Fatalf("live turns: %v", got)
+			}
+			if r := ingest(t, src, st); r.Read != 0 {
+				t.Fatalf("already corrected cursor was reread: %+v", r)
+			}
+		})
+	}
+}
+
 // A person who resumes a program's run in Kimi's TUI types into it: his prompts from then on are his, and the
 // prompt that started the run stays the program's.
 func TestKimiInteractivePromptsStayTheOwners(t *testing.T) {
