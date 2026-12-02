@@ -121,25 +121,26 @@ type listedCase struct {
 	Stage          string   `json:"stage,omitempty"`         // store.HandStage while it waits for a hand landing
 	HandLanding    string   `json:"hand_landing,omitempty"`  // the pull request it waits on (store.HandOf)
 	Configuration  string   `json:"configuration,omitempty"` // the file of the configuration proposal it waits on (store.ConfigOf)
-	Measurement    *struct {
-		WindowHours float64 `json:"window_hours"`
-		Before      int     `json:"before"`
-		After       int     `json:"after"`
-		Effect      string  `json:"effect"`
-		// Guarded marks a guard's watch, not a measured drop: before is its incidents, exposure the units they came in,
-		// after its recurrences.
-		Guarded  bool `json:"guarded,omitempty"`
-		Exposure int  `json:"exposure,omitempty"`
-		// Watched is a guarded close's exposure watched, 0 too; Unwatched says it watched nothing, and NoRate that it
-		// gives no P (no incident after its history's first, or nothing watched).
-		Watched   *int    `json:"watched,omitempty"`
-		Recur     float64 `json:"recur,omitempty"`
-		NoRate    bool    `json:"no_rate,omitempty"`
-		Unwatched bool    `json:"unwatched,omitempty"`
-		// Last marks the last measurement of an earlier change, which a case that came back keeps, not one of its own now.
-		Last bool `json:"last,omitempty"`
-	} `json:"measurement,omitempty"`
-	Signatures []string `json:"signatures"`
+
+	Measurement     *listedMeasurement `json:"measurement,omitempty"`
+	LastMeasurement *listedMeasurement `json:"last_measurement,omitempty"` // when a held guard recurrence has its own measurement entry
+	Signatures      []string           `json:"signatures"`
+}
+
+type listedMeasurement struct {
+	WindowHours float64 `json:"window_hours"`
+	Before      int     `json:"before"`
+	After       int     `json:"after"`
+	Effect      string  `json:"effect"`
+	// A guard counts incidents before its change, their exposure and recurrences after it.
+	Guarded  bool `json:"guarded,omitempty"`
+	Exposure int  `json:"exposure,omitempty"`
+	// Watched records a closed watch's exposure, including zero.
+	Watched   *int    `json:"watched,omitempty"`
+	Recur     float64 `json:"recur,omitempty"`
+	NoRate    bool    `json:"no_rate,omitempty"`
+	Unwatched bool    `json:"unwatched,omitempty"`
+	Last      bool    `json:"last,omitempty"` // the measurement belongs to an earlier change
 }
 
 func caseJSON(c store.Case) listedCase {
@@ -163,21 +164,8 @@ func caseJSON(c store.Case) listedCase {
 	if !c.Back.IsZero() {
 		l.Back = rfc3339(c.Back)
 	}
-	pendingGuard := c.Status == store.CaseDeployed && !c.GuardReached.IsZero() && c.Measurement.After > 0
-	if m := c.Measurement; m.Window > 0 || m.Effect != "" || pendingGuard {
-		l.Measurement = &struct {
-			WindowHours float64 `json:"window_hours"`
-			Before      int     `json:"before"`
-			After       int     `json:"after"`
-			Effect      string  `json:"effect"`
-			Guarded     bool    `json:"guarded,omitempty"`
-			Exposure    int     `json:"exposure,omitempty"`
-			Watched     *int    `json:"watched,omitempty"`
-			Recur       float64 `json:"recur,omitempty"`
-			NoRate      bool    `json:"no_rate,omitempty"`
-			Unwatched   bool    `json:"unwatched,omitempty"`
-			Last        bool    `json:"last,omitempty"`
-		}{WindowHours: m.Window.Hours(), Before: m.Before, After: m.After, Effect: m.Effect, Guarded: m.Guarded() || pendingGuard, Exposure: m.Exposure, Recur: m.Recur,
+	if m := c.Measurement; m.Window > 0 || m.Effect != "" {
+		l.Measurement = &listedMeasurement{WindowHours: m.Window.Hours(), Before: m.Before, After: m.After, Effect: m.Effect, Guarded: m.Guarded(), Exposure: m.Exposure, Recur: m.Recur,
 			Last: evidenceview.LastMeasurement(c)}
 		if closed := c.Status == store.CaseClosed && c.Reason == store.Guarded; m.Guarded() {
 			l.Measurement.NoRate = m.Before == 0 || m.Exposure == 0 || closed && (m.Watched == 0 || strings.HasPrefix(m.Effect, measure.GuardManual))
@@ -186,6 +174,12 @@ func caseJSON(c store.Case) listedCase {
 				l.Measurement.Watched, l.Measurement.Unwatched = &watched, m.Watched == 0
 			}
 		}
+	}
+	if c.Status == store.CaseDeployed && c.PendingGuardHits > 0 {
+		if l.Measurement != nil && l.Measurement.Last {
+			l.LastMeasurement = l.Measurement
+		}
+		l.Measurement = &listedMeasurement{Guarded: true, After: c.PendingGuardHits}
 	}
 	return l
 }

@@ -715,16 +715,59 @@ func TestCaseShowLabelsAKeptMeasurementAsTheLast(t *testing.T) {
 	if _, err := st.RegressCase(ctx, c.ID, "back at its old share", "loop:measure"); err != nil {
 		t.Fatal(err)
 	}
+	nextPackage := t.TempDir()
+	landed := time.Now().Add(-time.Hour)
 	for _, step := range []string{"regressed", "deployed"} {
 		if step == "deployed" {
 			toTesting()
-			if _, err := st.DeployCase(ctx, c.ID, filepath.Join(t.TempDir(), "p2"), time.Now().Add(-time.Hour), "landed", "loop:ship"); err != nil {
+			if _, err := st.DeployCase(ctx, c.ID, nextPackage, landed, "landed", "loop:ship"); err != nil {
 				t.Fatal(err)
 			}
 		}
 		if text, raw := views(t); !strings.Contains(text, "last measured: 6 before, 1 after") || strings.Contains(text, "  measured:") || !strings.Contains(raw, `"last":true`) {
 			t.Fatalf("%s, its last measurement kept:\n%s\n%s", step, text, raw)
 		}
+	}
+	if err := os.WriteFile(filepath.Join(nextPackage, "package.json"), []byte(`{"plan":{"guard":{"incidents":2,"exposure":80}}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RememberGuardBase(ctx, c.ID, landed); err != nil {
+		t.Fatal(err)
+	}
+	if text, raw := views(t); strings.Contains(text, "rollback held") || !strings.Contains(text, "last measured: 6 before, 1 after") ||
+		!strings.Contains(text, "its watch starts once") || strings.Contains(raw, `"guarded":true`) {
+		t.Errorf("reaching the base without a recurrence:\n%s\n%s", text, raw)
+	}
+	if err := st.GuardRecurred(ctx, c.ID, 3); err != nil {
+		t.Fatal(err)
+	}
+	text, raw := views(t)
+	type counts struct {
+		After   int
+		Guarded bool
+		Last    bool
+	}
+	var held struct {
+		Measurement     counts
+		LastMeasurement counts `json:"last_measurement"`
+	}
+	if err := json.Unmarshal([]byte(raw), &held); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(text, "recurred before its watch began: 3 units") || !strings.Contains(text, "last measured: 6 before, 1 after") ||
+		held.Measurement.After != 3 || !held.Measurement.Guarded || held.Measurement.Last ||
+		held.LastMeasurement.After != 1 || !held.LastMeasurement.Last || held.LastMeasurement.Guarded {
+		t.Errorf("a held recurrence before the watch and the previous measurement:\n%s\n%s", text, raw)
+	}
+	if _, err := st.RollBackCase(ctx, c.ID, "its revert went in", "loop:ship"); err != nil {
+		t.Fatal(err)
+	}
+	if text, raw := views(t); !strings.Contains(text, "last measured: 6 before, 1 after") || strings.Contains(text, "rollback held") ||
+		!strings.Contains(raw, `"last":true`) || strings.Contains(raw, `"guarded":true`) {
+		t.Errorf("rolling back the guard before it started:\n%s\n%s", text, raw)
+	}
+	if _, err := st.DeployCase(ctx, c.ID, t.TempDir(), landed, "landed", "loop:ship"); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := st.StartMeasuring(ctx, c.ID, 7*24*time.Hour, 4, time.Now().Add(-time.Hour), "loop:measure"); err != nil {
 		t.Fatal(err)

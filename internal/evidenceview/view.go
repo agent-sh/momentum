@@ -204,7 +204,9 @@ func Case(stdout io.Writer, c store.Case, evs []store.Evidence, log []store.Case
 	if !c.Deployed.IsZero() {
 		field("deployed", c.Deployed.Local().Format("2006-01-02 15:04")+" "+c.Package)
 	}
-	if m := c.Measurement; Guarded(c) {
+	m := c.Measurement
+	guarded, last := Guarded(c), LastMeasurement(c)
+	if guarded {
 		// a guard measures no rate: it watches for a problem that had stopped to come back
 		text := fmt.Sprintf("watching %dd for a recurrence, after %d incidents in %d units of exposure before the change; a problem that stopped by itself shows the same",
 			int(m.Window.Hours()/24), m.Before, m.Exposure)
@@ -212,8 +214,8 @@ func Case(stdout io.Writer, c store.Case, evs []store.Evidence, log []store.Case
 			incidents, exposure := planGuard(c)
 			text = fmt.Sprintf("its watch starts once its change is in effect: 30 days of watching for a recurrence, after %d incidents in %d units of exposure before it, as proposed; a problem that stopped by itself shows the same",
 				incidents, exposure)
-			if !c.GuardReached.IsZero() && m.After > 0 {
-				text = fmt.Sprintf("recurred before its watch began: %d units of its problem came back after reaching the base; its rollback is held", m.After)
+			if c.PendingGuardHits > 0 {
+				text = fmt.Sprintf("recurred before its watch began: %d units of its problem came back after reaching the base; its rollback is held", c.PendingGuardHits)
 			}
 		}
 		if c.Status == store.CaseMeasuring && m.After > 0 {
@@ -228,9 +230,10 @@ func Case(stdout io.Writer, c store.Case, evs []store.Evidence, log []store.Case
 			}
 		}
 		field("guarded", text)
-	} else if m.Window > 0 || m.Effect != "" {
+	}
+	if last || !guarded && (m.Window > 0 || m.Effect != "") {
 		name := "measured"
-		if LastMeasurement(c) {
+		if last {
 			name = "last measured"
 		}
 		field(name, fmt.Sprintf("%d before, %d after over %s each: %s", m.Before, m.After, m.Window, m.Effect))
@@ -248,7 +251,7 @@ func Case(stdout io.Writer, c store.Case, evs []store.Evidence, log []store.Case
 
 func StatusLine(c store.Case) string {
 	switch {
-	case c.Status == store.CaseDeployed && !c.GuardReached.IsZero() && c.Measurement.After > 0:
+	case c.Status == store.CaseDeployed && c.PendingGuardHits > 0:
 		return "deployed (guarded: recurred, rollback held)"
 	case c.Status == store.CaseMeasuring && Guarded(c) && c.Measurement.After > 0:
 		return "measuring (guarded: recurred, rollback held)"
@@ -305,7 +308,7 @@ func Guarded(c store.Case) bool {
 	if g, ok := packageGuard(c); ok {
 		return g != nil
 	}
-	return c.Measurement.Guarded()
+	return c.Measurement.Guarded() || c.Status == store.CaseDeployed && c.PendingGuardHits > 0
 }
 
 // guardOfPlan is what a view reads of a package's guard.

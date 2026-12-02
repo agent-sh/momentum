@@ -156,7 +156,7 @@ var keptColumns = []struct {
 	{"loop_runs", loopRunColumns},
 	{"cases", [][2]string{{"episode", "INTEGER NOT NULL DEFAULT 1"}, {"guard_exposure", "INTEGER NOT NULL DEFAULT 0"}, {"guard_watched", "INTEGER NOT NULL DEFAULT 0"},
 		{"guard_recur", "REAL NOT NULL DEFAULT 0"}, {"guard_reached", "INTEGER NOT NULL DEFAULT 0"}, {"guard_cursor", "INTEGER NOT NULL DEFAULT -1"},
-		{"guard_filed", "INTEGER NOT NULL DEFAULT -1"}}},
+		{"guard_filed", "INTEGER NOT NULL DEFAULT -1"}, {"guard_pending_hits", "INTEGER NOT NULL DEFAULT 0"}}},
 	{"event_seq", [][2]string{{"guard_invalidated", "INTEGER NOT NULL DEFAULT 0"}}},
 	{"capacity_runs", [][2]string{{"blind", "INTEGER NOT NULL DEFAULT 0"}}},
 	// NULL is not recorded (a build from before them stores neither, and evidence that is no event records neither);
@@ -170,6 +170,10 @@ var keptColumns = []struct {
 // judge an event the store has lost since; the evidence filed before takes them from its event where the store holds
 // it, and the rest are left not recorded (NULL). Each fill touches only the rows whose event the store holds.
 var columnFills = map[string]string{
+	// Older guards kept held recurrences in after_n before their watch. Only an otherwise empty
+	// measurement identifies those hits unambiguously. The next pass recounts live recurrences.
+	"cases.guard_pending_hits": `UPDATE cases SET guard_pending_hits = after_n, after_n = 0
+	  WHERE status = 'deployed' AND guard_reached != 0 AND window_ms = 0 AND effect = '' AND after_n > 0`,
 	"case_evidence.tool": `UPDATE case_evidence SET tool = COALESCE(e.tool, '') FROM events e
 	  WHERE e.id = substr(case_evidence.ref, 4) AND substr(case_evidence.ref, 1, 3) = 'ev:'`,
 	"case_evidence.cwd": `UPDATE case_evidence SET cwd = COALESCE(e.cwd, '') FROM events e

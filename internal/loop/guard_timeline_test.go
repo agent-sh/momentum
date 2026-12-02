@@ -156,10 +156,10 @@ func TestGuardTimelineRecursBeforeItCanWatch(t *testing.T) {
 	run(t, m.repo, "git", "checkout", "-q", "HEAD~1")
 	put(t, m.st, []store.Event{toolResult("between-landing-and-watch", m.deployed.Add(time.Millisecond), "sample", true)})
 	got := m.pass(t, Options{})
-	if got.Status != "held" || got.Result == nil || got.Result.Watched != 0 || m.theCase(t).Measurement.After != 1 {
-		t.Fatalf("recurrence before first effect: %+v, case %+v", got, m.theCase(t).Measurement)
+	if got.Status != "held" || got.Result == nil || got.Result.Watched != 0 || m.theCase(t).PendingGuardHits != 1 {
+		t.Fatalf("recurrence before first effect: %+v, pending hits %d", got, m.theCase(t).PendingGuardHits)
 	}
-	if got = m.pass(t, Options{}); got.Status != "held" || m.theCase(t).Measurement.After != 1 {
+	if got = m.pass(t, Options{}); got.Status != "held" || m.theCase(t).PendingGuardHits != 1 {
 		t.Fatalf("retry lost the recurrence: %+v", got)
 	}
 }

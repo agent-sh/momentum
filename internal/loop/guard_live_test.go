@@ -130,7 +130,7 @@ func TestADeletionOnlyChangeWatchesFromItsSighting(t *testing.T) {
 	m.pass(t, Options{})
 	m.clock = m.clock.Add(time.Hour)
 	got := m.pass(t, Options{})
-	if p, _, _ := m.r.Ship.Load(m.c.ID); !p.GuardFrom.Equal(landed.Add(2*aDay)) || got.Status != "held" || m.theCase(t).Measurement.After != 1 || !strings.Contains(got.Result.Effect, "outside watched exposure") {
+	if p, _, _ := m.r.Ship.Load(m.c.ID); !p.GuardFrom.Equal(landed.Add(2*aDay)) || got.Status != "held" || m.theCase(t).PendingGuardHits != 1 || !strings.Contains(got.Result.Effect, "outside watched exposure") {
 		t.Fatalf("its watch's start %s (landed %s): %+v", p.GuardFrom, landed, got)
 	}
 }
@@ -577,7 +577,7 @@ func simulateGuard(t *testing.T, h simHistory) {
 		switch {
 		case !recurStored.IsZero(): // Acts
 			if !(got.Status == store.CaseOpen || got.Status == store.CaseTesting ||
-				(got.Status == store.CaseMeasuring || got.Status == store.CaseDeployed) && got.Measurement.After > 0) {
+				got.Status == store.CaseMeasuring && got.Measurement.After > 0 || got.Status == store.CaseDeployed && got.PendingGuardHits > 0) {
 				t.Fatalf("+%s: a recurrence stored at +%s was not acted on: case %s %s (%s)", at.Sub(plan0), recurStored.Sub(plan0), got.Status, got.Reason, why)
 			}
 			// during the watch a live loop rolls its change back, and one that is not holds the rollback
