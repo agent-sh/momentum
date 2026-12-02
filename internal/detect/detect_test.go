@@ -217,6 +217,13 @@ func TestAFailureIsKeyedByItsOriginAndWords(t *testing.T) {
 		{"claude", "mcp__agent-chrome-bridge__chrome_navigate", "No tab with id: 123456789.", ""},
 		{"claude", "mcp__agent-chrome-bridge__chrome_close_tab", "Error: No tab with id: 123456789.", ""},
 		{"claude", "mcp__agent-chrome-bridge__chrome_new_tab", "Chrome bridge extension is not connected", "mcp:agent-chrome-bridge:chrome bridge extension is not connected"},
+		// Claude Code's REPL notice that a command outran its timeout and runs on in the background is no failure;
+		// a REPL script's own error still is
+		{"claude", "REPL", "ShellError: [still running] The command did not finish within its 600s timeout. It was NOT killed: it continues as background task bx7k2q9, and its output streams to /x/tasks/bx7k2q9.output.", ""},
+		{"claude", "REPL", "ShellError: [still running] The command did not finish within its 300s timeout. It was NOT killed: it continues as background task bx7k2q9.", ""},
+		{"claude", "REPL", "ShellError: exit 1: boom", "tool:repl:shellerror: exit N: boom"},
+		{"claude", "REPL", "ShellError: [still running] The user moved the command to the background. It was NOT killed: it continues as background task bx7k2q9.",
+			"tool:repl:shellerror: [still running] the user moved the command to the background"},
 		// Codex: a script's error, its commands under either header, the stdin it writes
 		{"codex", "exec", `Script failed Wall time 0.1 seconds Output: Script error: exec_command failed: CreateProcess { message: "Rejected(rm -f)" }`,
 			"tool:exec:exec_command failed: createprocess { message: Q }"},
