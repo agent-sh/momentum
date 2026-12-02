@@ -25,9 +25,8 @@ func ErrorClass(text string) string { return sessions.ErrorClass(text) }
 // too.
 func ResetAt(text string, at time.Time) (time.Time, bool) { return sessions.ResetAt(text, at) }
 
-// The agent's last words, as the store keeps an agent's text: its first headChars bytes and its end
-// (plain.KeptEnd: its last two sentences in at most tailMost bytes, else its last tailMost bytes), whitespace
-// folded. The rules read only this, live and in the replay alike.
+// The agent's last words, as the store keeps them: its first headChars bytes and
+// the sentence-aware end from plain.KeptEnd, with whitespace folded.
 const (
 	headChars = plain.SummaryHead
 	tailChars = plain.SummaryEnd
@@ -96,7 +95,7 @@ func tail(words string) string {
 // ends nothing, and neither does one that small letters follow ("e.g. two columns"): the rest would read as a
 // sentence of its own, without what it hangs on. A sentence that opens with a small letter (a file's or a command's
 // name) so joins the one before it, which widens what a reader of asks sees and what is quoted. An abbreviation
-// before a capital or a digit ("No. 3", "Dr. Smith") still ends one.
+// before a name or a numbered reference ("Dr. Smith", "No. 3") also stays with what follows.
 func sentences(text string) []string { return split(text, false) }
 
 // pieces splits a text at every mark that a space follows, whatever comes next: the sentences, with one that opens
@@ -186,24 +185,16 @@ func Promise(words string) string {
 	if ps := pieces(tail(words)); len(ps) > 0 && reFinal.MatchString(ps[len(ps)-1]) {
 		return ""
 	}
-	t := tail(words)
-	ss := sentences(t)
+	ss := sentences(tail(words))
 	first, left := 0, 2
 	if cutInside(words) {
 		// The kept end's first sentence may lack its start. When it is one of the last two, whether the words end
 		// by asking cannot be read ("Let me know which … . I'll build it after." with the cue cut away): no promise.
 		// An end kept from the mark before its last two sentences has that mark as its first, and both whole.
 		if len(ss) < 3 {
-			// A closing quote or emphasis immediately followed by a space belongs
-			// to the preceding sentence. Its two following sentences are complete.
-			closers := strings.TrimLeft(t, "\"'”’)]*_`")
-			if len(ss) != 2 || len(closers) == len(t) || !strings.HasPrefix(closers, " ") {
-				return ""
-			}
-			ss = sentences(strings.TrimSpace(closers))
-		} else {
-			first = 1
+			return ""
 		}
+		first = 1
 	}
 	for i := len(ss) - 1; i >= first && left > 0; i-- {
 		ps := pieces(ss[i])
@@ -239,16 +230,18 @@ func Cutoff(words string) bool { return reCutoff.MatchString(words) }
 // CutShort reports Hermes's notice that a turn did not complete, as it writes it after a restart or a failure.
 func CutShort(words string) bool { return reCutShort.MatchString(words) }
 
-// peerWait needs a named peer on the live scan. A service waiting for CI does
-// not become a session merely because its name occurs in the agent's promise.
-var peerWaitPattern = regexp.MustCompile(`(?i)\b(?:waiting (?:for|on) ([\w/-]+)(?:['’]s (?:answer|reply|message)| to (?:answer|reply|respond))|(?:when|once|after) ([\w/-]+) (?:says|replies|answers|responds|confirms))\b`)
+// Read the literal text between the wait and the reply. Session names can include
+// spaces, punctuation and non-ASCII letters. Only a name on the live scan counts.
+var peerWaitPattern = regexp.MustCompile(`(?i)\b(?:waiting (?:for|on) (.+?)(?:['’]s (?:answer|reply|message)| to (?:answer|reply|respond))|(?:when|once|after) (.+?) (?:says|replies|answers|responds|confirms))\b`)
 
-func waitsForPeer(words string, names map[string]bool, self string) bool {
+func waitsForPeer(words string, names map[string][]string, key string) bool {
 	for _, sentence := range lastSentences(words, 2) {
 		for _, match := range peerWaitPattern.FindAllStringSubmatch(sentence, -1) {
 			name := strings.ToLower(match[1] + match[2])
-			if name != strings.ToLower(self) && names[name] {
-				return true
+			for _, peer := range names[name] {
+				if peer != key {
+					return true
+				}
 			}
 		}
 	}

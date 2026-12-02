@@ -145,10 +145,10 @@ func (sv *Supervisor) Run(ctx context.Context, ss []*sessions.Session, starts ma
 	}()
 	probe := sv.Probe
 	seen := map[string]*seenSession{}
-	peerNames := make(map[string]bool, len(ss))
+	peerNames := make(map[string][]string, len(ss))
 	for _, peer := range ss {
-		if peer.Name != "" {
-			peerNames[strings.ToLower(peer.Name)] = true
+		if name := strings.ToLower(fold(peer.Name)); name != "" {
+			peerNames[name] = append(peerNames[name], peer.Key)
 		}
 	}
 	var sleep *[2]time.Time // asked once per run, and only when a session waits on a request or a run of its own
@@ -186,7 +186,7 @@ func (sv *Supervisor) Run(ctx context.Context, ss []*sessions.Session, starts ma
 		}
 		presence := h.presence(s, ownerAt, answered)
 		stop := StopOf(s, presence)
-		stop.WaitingForPeer = waitsForPeer(stop.Words, peerNames, s.Name)
+		stop.WaitingForPeer = waitsForPeer(stop.Words, peerNames, s.Key)
 		stop.TurnFor, stop.Before = h.turnFor(s, marks)
 		if !stop.RequestAt.IsZero() {
 			stop.ScreenIdle = h.idleAt[stop.RequestAt.UnixMilli()]

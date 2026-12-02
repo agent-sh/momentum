@@ -37,9 +37,9 @@ func Clip(s string, n int) string {
 	return s
 }
 
-// What a summary keeps of an agent's text: its first SummaryHead bytes and its end (KeptEnd), which is at least
-// SummaryEnd bytes and at most SummaryEndMost. The store and the rules that read a live session's last words cut
-// with the same three.
+// What a summary keeps of an agent's text: its first SummaryHead bytes and its end (KeptEnd).
+// SummaryEndMost bounds the suffix, apart from the sentence mark before a clipped closing delimiter.
+// The store and the rules that read a live session's last words cut with the same three.
 const (
 	SummaryHead    = 160
 	SummaryEnd     = 80
@@ -49,6 +49,8 @@ const (
 // reSentenceEnd is where a sentence may end: its marks, what closes a quote, a bracket or an emphasis after them,
 // and a space.
 var reSentenceEnd = regexp.MustCompile("[.!?]+[\"'”’)\\]*_`]*\\s+")
+
+const sentenceClosers = "\"'”’)]*_`"
 
 // A numbered list of one-sentence items is one sentence with what leads to it, or each item would read as a
 // sentence of its own ("Which do you prefer? 1. Rebase. 2. Merge."): the full stop of an item's number ("1.",
@@ -88,31 +90,41 @@ func SentenceEnds(text string, every bool) [][2]int {
 	return out
 }
 
-// KeptEnd is the end of a long text that a summary keeps. When its last two sentences fit in most bytes, it is
-// those, whole, from the mark that closed the sentence before them: an end that opens with a mark holds whole
-// sentences after it. Else it is the last most bytes, cut at a character: its first sentence was cut. It is never shorter than the last least bytes. Space at the
-// text's end is no part of it.
+// KeptEnd keeps the last two sentences from their preceding mark when they fit.
+// Otherwise it keeps up to most bytes, with one punctuation byte if the cut falls
+// in a sentence's closing delimiters. The result is never shorter than the last
+// least bytes. Trailing whitespace is omitted.
 func KeptEnd(text string, least, most int) string {
 	text = strings.TrimRightFunc(text, unicode.IsSpace)
 	if len(text) <= least {
 		return text
 	}
-	last := func(n int) string {
+	last := func(n int) int {
 		from := len(text) - n
 		for from < len(text) && !utf8.RuneStart(text[from]) {
 			from++
 		}
-		return text[from:]
+		return from
 	}
 	from := 0 // a text of one or two sentences is its own last two
-	if ends := SentenceEnds(text, false); len(ends) >= 2 {
+	ends := SentenceEnds(text, false)
+	if len(ends) >= 2 {
 		from = ends[len(ends)-2][0]
 	}
 	switch n := len(text) - from; {
 	case n > most:
-		return last(most)
+		from = last(most)
 	case n < least:
-		return last(least)
+		from = last(least)
+	}
+	if next, _ := utf8.DecodeRuneInString(text[from:]); strings.ContainsRune(sentenceClosers, next) {
+		for _, mark := range ends {
+			if mark[0] < from && from < mark[1] {
+				// Keep the original sentence mark. A closing delimiter inside
+				// a sentence has no such evidence in the source.
+				return text[mark[0]:mark[0]+1] + text[from:]
+			}
+		}
 	}
 	return text[from:]
 }

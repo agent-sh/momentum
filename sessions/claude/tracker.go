@@ -110,9 +110,10 @@ type Tracker struct {
 type track struct {
 	Tasks     map[string]*task `json:"tasks"`
 	EarlyDone map[string]bool  `json:"early_done,omitempty"`
-	Closed    map[string]*task `json:"closed"` // finished subagents a SendMessage can wake again
-	Calls     map[string]*call `json:"calls"`  // tool_use id -> call, until its result arrives
-	Group     []string         `json:"group"`  // tool_use ids of the latest assistant message
+	ShellIdle time.Time        `json:"shell_idle,omitzero"` // last native confirmation that no shell was running
+	Closed    map[string]*task `json:"closed"`              // finished subagents a SendMessage can wake again
+	Calls     map[string]*call `json:"calls"`               // tool_use id -> call, until its result arrives
+	Group     []string         `json:"group"`               // tool_use ids of the latest assistant message
 	LastMain  string           `json:"last_main"`
 	LastText  string           `json:"last_text"`
 	ErrText   string           `json:"err_text"`
@@ -1114,7 +1115,21 @@ func subagentActivity(path string, k *sessions.Task) {
 // Facts reads what was appended and fills the session's deterministic part: tasks, wakeups and loops, the
 // pending call and ask, an API error, the last message and the model.
 func (t *Tracker) Facts(s *sessions.Session, now time.Time) {
+	t.facts(s, now, time.Time{})
+}
+
+func (t *Tracker) facts(s *sessions.Session, now, shellIdle time.Time) {
 	s.Size = t.Update()
+	if shellIdle.After(t.st.ShellIdle) {
+		t.st.ShellIdle = shellIdle
+	}
+	if !t.st.ShellIdle.IsZero() {
+		for id, task := range t.st.Tasks {
+			if task.Kind == "bash" && !task.Started.IsZero() && task.Started.Before(t.st.ShellIdle) {
+				delete(t.st.Tasks, id)
+			}
+		}
+	}
 	s.Log = &t.st.log
 	s.Tasks = t.live(s.Started, now)
 	s.LastText = strings.TrimSpace(t.st.LastText)

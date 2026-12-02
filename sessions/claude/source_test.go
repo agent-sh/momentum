@@ -8,6 +8,7 @@ import (
 
 	"github.com/agent-sh/momentum/sessions"
 	"github.com/agent-sh/momentum/sessions/internal/fake"
+	"github.com/agent-sh/momentum/sessions/internal/saved"
 	"github.com/agent-sh/momentum/sessions/proc"
 )
 
@@ -169,5 +170,14 @@ func TestNativeIdleClosesShellJobsWithoutANotification(t *testing.T) {
 	src.Lister = listed{f}
 	if got := scan(t, src, f.StatusAt)["j1"]; len(got.Tasks) != 0 {
 		t.Fatalf("later idle status retained a shell job: %+v", got)
+	}
+	checkpoints := saved.New()
+	checkpoints.Save(src.Checkpoints())
+	x.user("continue").call("new", "Bash", map[string]any{"command": "make next"}).
+		result("new", "Command running in background with ID: b42.").say("Started another task.")
+	f.Status, f.StatusAt = "busy", x.at
+	got := runOnce(t, listed{f}, checkpoints, x.at)[0]
+	if len(got.Tasks) != 1 || got.Tasks[0].ID != "b42" {
+		t.Fatalf("newer work after the saved idle observation: %+v", got.Tasks)
 	}
 }

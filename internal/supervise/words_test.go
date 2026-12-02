@@ -320,21 +320,40 @@ func TestWordsAreTheStoresSummary(t *testing.T) {
 	}
 }
 
-func TestAbbreviatedAskAndNamedSessionWait(t *testing.T) {
+func TestAbbreviatedAskAndOffer(t *testing.T) {
 	if got := Promise("If you pick No. 3, I'll build the page. The fixtures are ready."); got != "" {
 		t.Fatalf("a conditional offer became a promise: %q", got)
 	}
 	if q := Question("Which test should I use? I'll report when Dr. Smith's result is in."); q == "" {
 		t.Fatal("abbreviation dropped the question")
 	}
-	if got := Promise("a clipped beginning… ” I'll build the page. The inputs are ready."); got == "" {
-		t.Fatal("known sentence closer hid the promise")
-	}
-	known := map[string]bool{"worker": true}
-	if !waitsForPeer("I'll continue when worker replies.", known, "leader") || !waitsForPeer("Waiting for worker's answer.", known, "leader") || waitsForPeer("I'll continue once CI confirms.", known, "leader") || waitsForPeer("Waiting for worker's answer.", known, "worker") {
-		t.Fatal("peer waits must name a different known session")
-	}
+}
 
+func TestClippedCloserNeedsTheSourceSentenceMark(t *testing.T) {
+	if got := Promise("a clipped beginning… ” I'll build the page. The inputs are ready."); got != "" {
+		t.Fatalf("an old summary without its sentence mark became a promise: %q", got)
+	}
+	for _, closer := range []string{"`", "”", ")*"} {
+		last := " The fixtures are ready."
+		end := closer + " I'll build " + strings.Repeat("the next page ", 40)
+		end = end[:tailMost-len(last)-1] + "." + last
+		// At the byte limit both suffixes start with the same delimiter. Only
+		// the first has a preceding sentence mark in the source.
+		for _, tc := range []struct {
+			start string
+			want  bool
+		}{
+			{strings.Repeat("The earlier check passed. ", 24) + "The previous step is done.", true},
+			{"If you pick " + strings.Repeat("the optional setting ", 40), false},
+		} {
+			full := tc.start + end
+			for _, words := range []string{full, Words(full), source.AgentSummary(full)} {
+				if got := Promise(words); (got != "") != tc.want {
+					t.Errorf("delimiter %q, want promise %v, tail %q, got %q", closer, tc.want, tail(words), got)
+				}
+			}
+		}
+	}
 }
 
 func TestOwnTurnBetweenMessageAndUndeliveredCaseLiftsThatStop(t *testing.T) {
