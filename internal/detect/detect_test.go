@@ -246,6 +246,9 @@ func TestAFailureIsKeyedByItsOriginAndWords(t *testing.T) {
 		{"claude", "REPL", "Error: write /h/u/.claude/projects/p/memory/note.md: rulebook: a reviewer checked this memory note against the conversation and could not confirm it (round 1): The quote widens the scope.", ""},
 		{"claude", "REPL", "Error: write /h/u/.claude/projects/p/memory/note.md: rulebook: a reviewer checked this memory note against the conversation and could not confirm it (round 2): It calls a choice a ruling.", ""},
 		{"claude", "REPL", "Error: write /h/u/a.txt: EACCES: permission denied", "tool:repl:error: write P: eacces: permission denied"},
+		{"claude", "REPL", "<tool_use_error>ShellError: Command failed with exit code 2:</tool_use_error>", ""},
+		{"claude", "REPL", "Error: write /work/two words/note: rulebook: a reviewer checked this memory note against the conversation and found it wrong (round 2)", ""},
+		{"claude", "REPL", "Error: write /work/two words/note: rulebook: a reviewer checked this memory note against the conversation and could not confirm it (round 2)", ""},
 		// Claude Code's REPL notice that a command outran its timeout and runs on in the background is no failure;
 		// a REPL script's own error still is
 		{"claude", "REPL", "ShellError: [still running] The command did not finish within its 600s timeout. It was NOT killed: it continues as background task bx7k2q9, and its output streams to /x/tasks/bx7k2q9.output.", ""},
@@ -2582,6 +2585,9 @@ func TestAWebFetchRefusalIsKeyedByItsHost(t *testing.T) {
 	call := func(host, path string) string { return `{"url":"https://` + host + `/` + path + `","prompt":"p"}` }
 	for _, c := range []struct{ tool, text, call, want string }{
 		{"WebFetch", refused(10, 1, 2, 3, 443), call("sitea", "x"), "host:webfetch:sitea"},
+		{"WebFetch", "connect ECONNREFUSED [2001:db8::1]:443", call("[2001:db8::1]:8443", "x"), "host:webfetch:2001:db8::1"},
+		{"WebFetch", "<tool_use_error>" + refused(10, 1, 2, 3, 443) + "</tool_use_error>", call("sitea", "x"), "host:webfetch:sitea"},
+		{"WebFetch", "<tool_use_error>read ECONNRESET</tool_use_error>", call("siteb", "x"), "host:webfetch:siteb"},
 		{"WebFetch", refused(10, 1, 2, 3, 443), call("SiteA", "other"), "host:webfetch:sitea"},
 		{"WebFetch", refused(10, 4, 5, 6, 443), call("siteb", ""), "host:webfetch:siteb"},
 		{"WebFetch", "connect ETIMEDOUT " + addr(10, 7, 8, 9, 443), call("sitec", "y"), "host:webfetch:sitec"},

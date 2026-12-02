@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"math"
+	"net/netip"
 	"net/url"
 	"path"
 	"regexp"
@@ -1145,7 +1146,9 @@ func failureOf(harness, tool, text, call string) (FailureKey, bool) {
 		}
 	}
 	wrapped := strings.HasPrefix(text, "<tool_use_error>")
-	text = strings.TrimSpace(strings.TrimPrefix(text, "<tool_use_error>"))
+	if wrapped {
+		text = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(strings.TrimPrefix(text, "<tool_use_error>")), "</tool_use_error>"))
+	}
 	if ownerNoRe.MatchString(text) || toolresult.Cancelled(text) {
 		return FailureKey{Origin: declined}, false
 	}
@@ -1248,12 +1251,14 @@ var replParseRe = regexp.MustCompile(`^(?:<tool_use_error>)?(?:Syntax error, so 
 
 // rulebookHoldRe is the rulebook mod's hold of a memory note its reviewer could not confirm against the
 // conversation, or found wrong, at a numbered round: nothing was written, and the agent revises the note and saves it.
-var rulebookHoldRe = regexp.MustCompile(`^(?:<tool_use_error>)?rulebook: a reviewer checked this memory note against the conversation and (?:could not confirm it|found it wrong) \(round \d+\)`)
+const rulebookVerdict = `rulebook: a reviewer checked this memory note against the conversation and (?:could not confirm it|found it wrong) \(round \d+\)`
+
+var rulebookHoldRe = regexp.MustCompile(`^(?:<tool_use_error>)?` + rulebookVerdict)
 
 // replRulebookHoldRe is Claude Code's REPL re-raising a write() its script made that the rulebook mod's reviewer
 // held: the note stretched what the owner said, nothing was written, and the agent saves it again. The hold is
 // already recorded as its own deny on the Write.
-var replRulebookHoldRe = regexp.MustCompile(`^(?:<tool_use_error>)?Error: write \S+: rulebook: a reviewer checked this memory note against the conversation and could not confirm it \(round \d+\)`)
+var replRulebookHoldRe = regexp.MustCompile(`^(?:<tool_use_error>)?Error: write [^\r\n]+: ` + rulebookVerdict)
 
 // replRunningRe is Claude Code's REPL notice that a shell command its script waited on outran its timeout and moved
 // to a background task, not killed: the harness tells the agent when it ends. The command's own Bash result is no
@@ -1375,7 +1380,11 @@ func urlHost(raw string) string {
 	if err != nil {
 		return ""
 	}
-	if h := strings.TrimSuffix(strings.ToLower(u.Hostname()), "."); hostNameRe.MatchString(h) {
+	h := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	if ip, err := netip.ParseAddr(h); err == nil && ip.Is6() {
+		return ip.String()
+	}
+	if hostNameRe.MatchString(h) {
 		return h
 	}
 	return ""
