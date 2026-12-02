@@ -1173,6 +1173,9 @@ func failureOf(harness, tool, text, call string) (FailureKey, bool) {
 		return FailureKey{Origin: "guard:" + slug(m[1], 30), Text: Norm(firstClause(m[2]), keyChars)}, true
 	}
 	if m := deniedRe.FindStringSubmatch(text); m != nil && wrapped {
+		if toolOrigin(tool) == "tool:write" && rulebookHoldRe.MatchString(text) {
+			return FailureKey{}, false
+		}
 		return FailureKey{Origin: "guard:" + slug(m[1], 30), Text: Norm(firstClause(m[2]), keyChars)}, true
 	}
 	if m := heldRe.FindStringSubmatch(text); m != nil {

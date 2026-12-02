@@ -11,12 +11,20 @@ func TestARulebookHoldOfAWriteIsNoFailure(t *testing.T) {
 		"rulebook: a reviewer checked this memory note against the conversation and found it wrong (round 1): The note says a step ran that did not.",
 		"rulebook: a reviewer checked this memory note against the conversation and could not confirm it (round 3): The note still states a relay as a ruling.",
 	} {
-		if k, ok := FailureOf("claude", "Write", text, `{"file_path":"/w/memory/note.md"}`); ok {
-			t.Errorf("%q: keyed %q, want no key", text, k.String())
+		for _, msg := range []string{text, "<tool_use_error>" + text + "</tool_use_error>"} {
+			if k, ok := FailureOf("claude", "Write", msg, `{"file_path":"/w/memory/note.md"}`); ok {
+				t.Errorf("%q: keyed %q, want no key", msg, k.String())
+			}
+		}
+		for _, kind := range []string{"deny", "held"} {
+			if k, ok := MistakeKey(kind, "Write", "Write: "+text); ok {
+				t.Errorf("%s: keyed %q, want no key", kind, k.String())
+			}
 		}
 	}
 	for _, c := range []struct{ text, want string }{
 		{"rulebook: a reviewer is down", "tool:write:rulebook: a reviewer is down"},
+		{"<tool_use_error>rulebook: a reviewer is down</tool_use_error>", "guard:rulebook:a reviewer is down"},
 	} {
 		k, ok := FailureOf("claude", "Write", c.text, `{"file_path":"/w/memory/note.md"}`)
 		if !ok || k.String() != c.want {
