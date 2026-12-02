@@ -402,6 +402,20 @@ func (r *Runner) measureCase(ctx context.Context, c store.Case, dry bool) Measur
 			}
 			return r.guardRegressed(ctx, c, &p, *p.Plan, m, result.recurrences, now, dry)
 		} else {
+			// A source can correct a signal-only event. This full scan found no
+			// recurrence, including the case's own evidence, before any wait returns.
+			hadRecurrence := p.Held || c.PendingGuardHits > 0 || c.Status == store.CaseMeasuring && c.Measurement.After > 0
+			if !dry && hadRecurrence && !times.reached.IsZero() {
+				if err := r.Store.GuardRecurred(ctx, c.ID, 0); err != nil {
+					return failed(err.Error())
+				}
+				if p.Held {
+					p.Held = false
+					if err := r.Ship.save(&p); err != nil {
+						return failed(err.Error())
+					}
+				}
+			}
 			chosen := p.Plan.Guard
 			why, err := r.guardAdmission(ctx, c, &p, result.own)
 			if err != nil {

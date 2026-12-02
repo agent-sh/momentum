@@ -164,6 +164,47 @@ func TestGuardTimelineRecursBeforeItCanWatch(t *testing.T) {
 	}
 }
 
+func TestGuardTimelineDropsACorrectedSignalFromAHeldRollback(t *testing.T) {
+	for _, during := range []bool{false, true} {
+		t.Run(fmt.Sprintf("watch_started_%t", during), func(t *testing.T) {
+			m := guarded(t, time.Hour, toolSignal.Source, nil)
+			if during {
+				m.pass(t, Options{})
+			} else {
+				run(t, m.repo, "git", "checkout", "-q", "HEAD~1")
+			}
+			hits := func() int {
+				c := m.theCase(t)
+				if c.Status == store.CaseDeployed {
+					return c.PendingGuardHits
+				}
+				return c.Measurement.After
+			}
+			writeSignal := func(failed bool) {
+				put(t, m.st, []store.Event{toolResult("same-result", m.deployed.Add(time.Second), "sample", failed)})
+			}
+			writeSignal(true)
+			if got := m.pass(t, Options{}); got.Status != "held" || hits() != 1 {
+				t.Fatalf("original signal: %+v, stored %d", got, hits())
+			}
+			writeSignal(false)
+			if got := m.pass(t, Options{Dry: true}); got.Status != "waiting" || hits() != 1 {
+				t.Fatalf("dry recount: %+v, stored %d", got, hits())
+			}
+			if got := m.pass(t, Options{}); got.Status != "waiting" || hits() != 0 {
+				t.Fatalf("recount after correction: %+v, stored %d", got, hits())
+			}
+			if p, ok, err := m.r.Ship.Load(m.c.ID); err != nil || !ok || p.Held {
+				t.Fatalf("package after correction: held %t, found %t, error %v", p.Held, ok, err)
+			}
+			writeSignal(true)
+			if got := m.pass(t, Options{}); got.Status != "held" || hits() != 1 || len(m.notes(t)) != 1 {
+				t.Fatalf("signal matches again: %+v, stored %d, notes %d", got, hits(), len(m.notes(t)))
+			}
+		})
+	}
+}
+
 func TestGuardTimelineRewritesCannotCrossItsCut(t *testing.T) {
 	for _, after := range []bool{false, true} {
 		m := guarded(t, time.Hour, toolSignal.Source, nil)

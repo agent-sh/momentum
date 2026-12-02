@@ -1960,12 +1960,13 @@ func (s *Store) CloseGuarded(ctx context.Context, id string, incidents, exposure
 	return c, tx.Commit()
 }
 
-// GuardRecurred records units of recurrence when rollback is held. Until the watch starts,
-// after_n may belong to an earlier improvement. Starting the watch replaces that measurement.
+// GuardRecurred records the current units of recurrence, including zero after a corrected signal.
+// Until the watch starts, after_n may belong to an earlier improvement.
 func (s *Store) GuardRecurred(ctx context.Context, id string, units int) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE cases SET guard_pending_hits = CASE WHEN status = ?4 THEN ?1 ELSE 0 END,
 	  after_n = CASE WHEN status = ?5 THEN ?1 ELSE after_n END, updated = ?2 WHERE id = ?3 AND
-	  ((status = ?4 AND guard_reached != 0) OR (status = ?5 AND guard_exposure > 0))`,
+	  ((status = ?4 AND guard_reached != 0 AND guard_pending_hits != ?1) OR
+	   (status = ?5 AND guard_exposure > 0 AND after_n != ?1))`,
 		units, time.Now().UnixMilli(), id, CaseDeployed, CaseMeasuring)
 	return err
 }
