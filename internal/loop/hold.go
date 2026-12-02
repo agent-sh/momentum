@@ -127,11 +127,13 @@ func (r *Runner) markHold(ctx context.Context, c store.Case, why string, waiting
 	return r.Store.CaseNote(cleanedNote(ctx), c.ID, store.ActionHeld, store.HoldDetail(clean, c.Episode), "loop")
 }
 
-// raiseHold raises the note of a hold for a package of another place (unfinishedHold) once it has lasted configRaise,
+const transitionReceiptHold = "the package transition is waiting to reconcile its outgoing receipt"
+
+// raiseHold raises an outgoing package or staged receipt hold once it has lasted configRaise,
 // counting from the hold's first note, as noteBaseHold raises a base's: a standing low note is raised, and one its
 // reader resolved low is put back raised, once; one resolved at normal importance stays resolved while the hold lasts.
 func (r *Runner) raiseHold(ctx context.Context, c store.Case, why string) error {
-	if !strings.HasPrefix(why, unfinishedPrefix) {
+	if why != transitionReceiptHold && !strings.HasPrefix(why, unfinishedPrefix) {
 		return nil
 	}
 	sum := sha256.Sum256([]byte(why))

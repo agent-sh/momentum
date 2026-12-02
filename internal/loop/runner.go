@@ -920,7 +920,7 @@ func (r *Runner) candidates(ctx context.Context, family, only string, dry bool) 
 			}
 			if !dry {
 				if err := r.Ship.recoverTransition(ctx, c); err != nil {
-					why := "the package transition is waiting to reconcile its outgoing receipt"
+					why := transitionReceiptHold
 					if err := r.markHold(ctx, c, why, false); err != nil {
 						return nil, "", err
 					}
