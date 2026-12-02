@@ -118,7 +118,14 @@ func noteDone(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 			return err
 		}
 		if found {
-			proof, err = noteDecision(e, "momentum note done "+args[0])
+			note, err := st.NoteByID(ctx, args[0])
+			if errors.Is(err, store.ErrNoNote) {
+				return usageError{err.Error()}
+			}
+			if err != nil {
+				return err
+			}
+			proof, err = noteDecision(e, "momentum note done "+args[0], note.Raised)
 			if err != nil {
 				return err
 			}

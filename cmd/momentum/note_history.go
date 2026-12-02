@@ -18,7 +18,7 @@ import (
 // Bind a complete interactive history entry to the raw turn at the persisted event's
 // offset. Neither a normalized store summary nor an arbitrary maximum logging delay
 // identifies a submission. Repeated indistinguishable commands in a session stay unresolved.
-func noteDecision(e store.Event, command string) (*store.NoteDecision, error) {
+func noteDecision(e store.Event, command string, raised time.Time) (*store.NoteDecision, error) {
 	if e.Source != store.Transcripts || e.Actor != store.ActorOwner || e.Kind != "owner_text" || e.Session == "" ||
 		e.Agent != "" || e.Experiment != "" || e.Heuristic || (e.Harness != "claude" && e.Harness != "codex") {
 		return nil, nil
@@ -63,7 +63,7 @@ func noteDecision(e store.Event, command string) (*store.NoteDecision, error) {
 	if history == "" {
 		return nil, nil
 	}
-	submitted, err := noteSubmission(history, e, command)
+	submitted, err := noteSubmission(history, e, command, raised)
 	if err != nil || submitted.IsZero() || submitted.After(e.TS) {
 		return nil, err
 	}
@@ -74,7 +74,7 @@ func noteDecision(e store.Event, command string) (*store.NoteDecision, error) {
 	return &store.NoteDecision{Event: e, Command: command, Submitted: submitted}, nil
 }
 
-func noteSubmission(path string, e store.Event, command string) (time.Time, error) {
+func noteSubmission(path string, e store.Event, command string, raised time.Time) (time.Time, error) {
 	var found time.Time
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
 	if errors.Is(err, os.ErrNotExist) {
@@ -108,7 +108,9 @@ func noteSubmission(path string, e store.Event, command string) (time.Time, erro
 				at = time.UnixMilli(h.Timestamp)
 			}
 		}
-		if !at.IsZero() {
+		// Older occurrences and later submissions cannot be the command behind
+		// this event. A coarse timestamp straddling the issue still fails closed.
+		if !at.IsZero() && at.After(raised) && !at.After(e.TS) {
 			if !found.IsZero() {
 				return time.Time{}, nil
 			}

@@ -384,6 +384,18 @@ func (s *Store) finishNote(ctx context.Context, id string, at time.Time, proof *
 	return n, true, tx.Commit()
 }
 
+// NoteByID reads the occurrence a relay will verify. The final write rechecks it under its transaction.
+func (s *Store) NoteByID(ctx context.Context, id string) (Note, error) {
+	ns, err := notes(ctx, s.db, "WHERE id=?", id)
+	if err != nil {
+		return Note{}, err
+	}
+	if len(ns) == 0 {
+		return Note{}, fmt.Errorf("%w: %q", ErrNoNote, id)
+	}
+	return ns[0], nil
+}
+
 // Notes returns every note, done ones too, newest first.
 func (s *Store) Notes(ctx context.Context) ([]Note, error) {
 	return notes(ctx, s.db, "")

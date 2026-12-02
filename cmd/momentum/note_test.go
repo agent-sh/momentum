@@ -158,6 +158,38 @@ func TestProtectedNoteCannotBeRewrittenOrResolvedFromOrdinaryWords(t *testing.T)
 	}
 }
 
+func TestReissuedNoteCanReceiveAnotherDecisionInTheSameConversation(t *testing.T) {
+	base := time.Unix(1700000000, 0)
+	path := filepath.Join(t.TempDir(), "history.jsonl")
+	command := "momentum note done decision"
+	session := "fixture-owner"
+	write := func(ms ...int64) {
+		t.Helper()
+		var data []byte
+		for _, m := range ms {
+			line, err := json.Marshal(map[string]any{"sessionId": session, "display": command, "timestamp": base.UnixMilli() + m, "pastedContents": map[string]any{}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			data = append(data, line...)
+			data = append(data, '\n')
+		}
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ev := store.Event{Harness: "claude", Session: session, TS: base.Add(950 * time.Millisecond)}
+	raised := base.Add(400 * time.Millisecond)
+	write(100, 800, 1100)
+	if got, err := noteSubmission(path, ev, command, raised); err != nil || !got.Equal(base.Add(800*time.Millisecond)) {
+		t.Fatalf("decision for current occurrence: %v %v", got, err)
+	}
+	write(100, 600, 800, 1100)
+	if got, err := noteSubmission(path, ev, command, raised); err != nil || !got.IsZero() {
+		t.Fatalf("ambiguous decision credited: %v %v", got, err)
+	}
+}
+
 func TestNoteRelayBindsSubmissionToItsWholeNativeTurn(t *testing.T) {
 	base := time.Unix(1711000000, 0)
 	for _, tc := range []struct {
