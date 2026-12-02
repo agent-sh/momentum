@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/agent-sh/tacit/client/pkg/evidence"
 	"github.com/klauspost/compress/zstd"
@@ -173,7 +174,7 @@ func TestKimiExternalSessionImport(t *testing.T) {
 			kimiState(t, path, "{")
 			appendJSONLines(t, path, kimiRecord("turn.ended", map[string]any{}))
 			ingest(t, src, st)
-			kimiState(t, path, `{"version":2,"lastPrompt":"marker-7f3a copied","custom":{"imported_from":"`+origin+`","imported_source_id":"shared"}}`)
+			kimiImportedState(t, path, origin, "marker-7f3a copied", 1780000000000)
 			ingest(t, src, st)
 			if got := ownerTexts(t, st); len(got) != 0 {
 				t.Fatalf("copied prompts credited to owner: %v", got)
@@ -189,9 +190,15 @@ func TestKimiExternalSessionImport(t *testing.T) {
 			}
 			live := kimiPrompt("marker-7f3a resumed")
 			live["turnId"] = 2
+			live["time"] = int64(1780000003000)
+			kimiImportedState(t, path, origin, "marker-7f3a resumed", 1780000002999)
+			appendJSONLines(t, path, live)
+			ingest(t, src, st)
 			steer := kimiPrompt("marker-7f3a steered")
 			steer["type"] = "turn.steer"
-			appendJSONLines(t, path, live, steer)
+			steer["time"], steer["turnId"] = int64(1780000004000), 2
+			kimiImportedState(t, path, origin, "marker-7f3a steered", 1780000003999)
+			appendJSONLines(t, path, steer)
 			ingest(t, src, st)
 			if got := ownerTexts(t, st); !slices.Equal(got, []string{"marker-7f3a resumed", "marker-7f3a steered"}) {
 				t.Fatalf("live turns: %v", got)
@@ -200,6 +207,196 @@ func TestKimiExternalSessionImport(t *testing.T) {
 				t.Fatalf("already corrected cursor was reread: %+v", r)
 			}
 		})
+	}
+}
+
+// Kimi imports the source's modified time into createdAt and updatedAt. The client writes a new
+// display and touches updatedAt before submitting. Print mode only submits the numbered wire row.
+func kimiImportedState(t *testing.T, path, source, display string, updated int64) {
+	t.Helper()
+	meta, err := json.Marshal(map[string]any{
+		"version": 2, "lastPrompt": display, "createdAt": int64(1780000000000), "updatedAt": updated,
+		"custom": map[string]any{
+			"imported_from": source, "imported_source_id": "synthetic",
+			"imported_at": time.UnixMilli(1780000001000).UTC().Format(time.RFC3339Nano),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	kimiState(t, path, string(meta))
+}
+
+func TestKimiResumedImportAttributesTheSubmittedPrompt(t *testing.T) {
+	const copied = "marker-7f3a original"
+	const automated = "marker-7f3a automated"
+	const typed = "marker-7f3a typed"
+	long := "marker-7f3a " + strings.Repeat("🌿 ", 1329) + "next step"
+	longDisplay := "marker-7f3a " + strings.Repeat("🌿 ", 1329) + "n" // 4000 UTF-16 code units
+	bisected := strings.Repeat("x ", 1999) + "x🌿"
+	for _, tc := range []struct {
+		name, display string
+		updated       int64
+		continuations []string
+		wantOwners    []string
+	}{
+		{"print only", copied, 1780000000000, []string{automated}, nil},
+		{"typed", typed, 1780000002500, []string{typed}, []string{typed}},
+		{"print then typed in one read", typed, 1780000003500, []string{automated, typed}, []string{typed}},
+		{"typed then print in one read", typed, 1780000005000, []string{typed, automated}, []string{typed}},
+		{"print repeats original", copied, 1780000000000, []string{copied}, nil},
+		{"outcome touches clock while display stays copied", copied, 1780000005000, []string{copied}, nil},
+		{"missing displayed turn", "marker-7f3a absent", 1780000005000, []string{typed, automated}, nil},
+		{"identical live words", typed, 1780000005000, []string{typed, typed}, nil},
+		{"long display in one batch", longDisplay, 1780000003500, []string{automated, long}, []string{long}},
+		{"different prompts share clipped display", longDisplay, 1780000005000, []string{long, longDisplay + "othing"}, nil},
+		{"display normalizes whitespace", typed, 1780000002500, []string{"  marker-7f3a\n  typed  "}, []string{typed}},
+		{"clip in a surrogate pair", strings.Repeat("x ", 1999) + "x\uFFFD", 1780000002500, []string{bisected}, []string{bisected}},
+		{"clip at a complete code unit", longDisplay, 1780000002500, []string{longDisplay + "🌿"}, []string{longDisplay + "🌿"}},
+		{"publisher clocks unavailable", typed, 0, []string{typed}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			path := filepath.Join(home, ".kimi-code", "sessions", "fixture", "run", "agents", "main", "wire.jsonl")
+			rows := []map[string]any{kimiPrompt("<imported_conversation>\n<turn index=\"1\">\n<user>\n" +
+				copied + "\n</user>\n</turn>\n</imported_conversation>")}
+			for i, text := range tc.continuations {
+				row := kimiPrompt(text)
+				row["agentId"], row["turnId"], row["time"] = "main", i+1, int64(1780000003000+i*1000)
+				rows = append(rows, row)
+			}
+			writeJSONLines(t, path, rows...)
+			kimiImportedState(t, path, "codex", tc.display, tc.updated)
+			st := openStore(t)
+			ingest(t, transcripts(home), st)
+			got := ownerTexts(t, st)
+			want := make([]string, len(tc.wantOwners))
+			for i, text := range tc.wantOwners {
+				want[i] = oneLine(prefix(text, ownerChars), len(text) > ownerChars)
+			}
+			if !slices.Equal(got, want) {
+				t.Fatalf("owner turns: %q, wanted %q", got, want)
+			}
+			if got := len(all(t, st, "transcripts")); got != len(rows) {
+				t.Fatalf("stored %d rows for %d prompts", got, len(rows))
+			}
+			if tc.name == "print only" && promptActors(t, st)[automated] != "harness harness_text" {
+				t.Fatal("print mode with untouched import metadata lost its generated-input attribution")
+			}
+			if tc.name == "print then typed in one read" && promptActors(t, st)[automated] != "unknown harness_text" {
+				t.Fatal("the latest display cannot identify the sender of the earlier plain prompt")
+			}
+		})
+	}
+}
+
+func TestKimiImportedDisplayDoesNotCreditAnotherReadOfTheSameWords(t *testing.T) {
+	home := t.TempDir()
+	path := filepath.Join(home, ".kimi-code", "sessions", "fixture", "run", "agents", "main", "wire.jsonl")
+	writeJSONLines(t, path, kimiPrompt("<user>\n[Earlier source text omitted: 50 characters. See the full history attachment.]\nsource suffix\n</user>"))
+	kimiImportedState(t, path, "codex", "marker-7f3a copied", 1780000000000)
+	st, src := openStore(t), transcripts(home)
+	ingest(t, src, st)
+	cursors, err := st.FileCursors(context.Background(), src.Name())
+	if err != nil || strings.Contains(string(cursors[path].State), "marker-7f3a copied") {
+		t.Fatalf("initial display leaked into the cursor or cursor load failed: %v", err)
+	}
+	live := kimiPrompt("marker-7f3a typed")
+	live["turnId"], live["time"] = 1, int64(1780000003000)
+	kimiImportedState(t, path, "codex", "marker-7f3a typed", 1780000002999)
+	appendJSONLines(t, path, live)
+	ingest(t, src, st)
+	live["turnId"], live["time"] = 2, int64(1780000004000)
+	appendJSONLines(t, path, live) // Print resubmits the same words without touching the display.
+	ingest(t, src, st)
+	if got := ownerTexts(t, st); !slices.Equal(got, []string{"marker-7f3a typed"}) {
+		t.Fatalf("owner turns after print mode reused the display: %v", got)
+	}
+	// The web client leaves its own origin on the wire even if a later prompt replaced its display.
+	web := kimiPrompt("marker-7f3a web client")
+	web["turnId"], web["time"] = 3, int64(1780000005000)
+	web["origin"] = map[string]any{"kind": "user", "clientMetadata": []any{map[string]any{"display_text": "marker-7f3a web client"}}}
+	live = kimiPrompt("marker-7f3a next")
+	live["turnId"], live["time"] = 4, int64(1780000006000)
+	kimiImportedState(t, path, "codex", "marker-7f3a next", 1780000005999)
+	appendJSONLines(t, path, web, live)
+	ingest(t, src, st)
+	if got := ownerTexts(t, st); !slices.Equal(got, []string{"marker-7f3a next", "marker-7f3a typed", "marker-7f3a web client"}) {
+		t.Fatalf("interleaved client continuations: %v", got)
+	}
+}
+
+func TestKimiVersionTwoImportReplacesHeadlessOwnerRows(t *testing.T) {
+	home := t.TempDir()
+	path := filepath.Join(home, ".kimi-code", "sessions", "fixture", "run", "agents", "main", "wire.jsonl")
+	launcher, empty, typed := kimiPrompt("marker-7f3a automated"), kimiPrompt(""), kimiPrompt("marker-7f3a typed")
+	launcher["turnId"], launcher["time"] = 1, int64(1780000002000)
+	empty["turnId"], empty["time"] = 2, int64(1780000003000)
+	typed["turnId"], typed["time"] = 3, int64(1780000004000)
+	writeJSONLines(t, path, kimiPrompt("marker-7f3a copied"), launcher, empty, typed)
+	kimiState(t, path, `{"version":2,"lastPrompt":"marker-7f3a copied"}`)
+	st, src := openStore(t), transcripts(home)
+	ingest(t, src, st)
+	if got := len(ownerTexts(t, st)); got != 4 {
+		t.Fatalf("seeded %d owner rows, want 4", got)
+	}
+	cur := kimiOldRule(t, st, src)[path]
+	var state nativeState
+	if err := json.Unmarshal(cur.State, &state); err != nil {
+		t.Fatal(err)
+	}
+	state.Rule, state.ImportedFrom = 2, "codex"
+	cur.State, _ = json.Marshal(state)
+	if _, _, err := st.PutFiles(context.Background(), []store.FileWrite{{Cursor: cur}}); err != nil {
+		t.Fatal(err)
+	}
+	kimiImportedState(t, path, "codex", "marker-7f3a typed", 1780000003999)
+	ingest(t, src, st)
+	if got := ownerTexts(t, st); !slices.Equal(got, []string{"marker-7f3a typed"}) {
+		t.Fatalf("owner turns after replacing version 2 rows: %v", got)
+	}
+	if got := len(all(t, st, "transcripts")); got != 4 {
+		t.Fatalf("replaced four records with %d records", got)
+	}
+	if r := ingest(t, src, st); r.Read != 0 {
+		t.Fatalf("unchanged import was read again: %+v", r)
+	}
+}
+
+func TestKimiCompressedImportReplacesOldOwnerRowsOnce(t *testing.T) {
+	home := t.TempDir()
+	path := filepath.Join(home, ".kimi-code", "sessions", "fixture", "run", "agents", "main", "wire.jsonl")
+	launcher := kimiPrompt("marker-7f3a automated")
+	launcher["turnId"], launcher["time"] = 1, int64(1780000003000)
+	writeJSONLines(t, path, kimiPrompt("marker-7f3a copied"), launcher)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc, err := zstd.NewWriter(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer enc.Close()
+	if err := os.WriteFile(path+".zst", enc.EncodeAll(raw, nil), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	kimiState(t, path, `{"version":2,"lastPrompt":"marker-7f3a copied"}`)
+	src, st := transcripts(home), openStore(t)
+	ingest(t, src, st)
+	if len(ownerTexts(t, st)) != 2 {
+		t.Fatal("the old state did not credit both prompts")
+	}
+	kimiImportedState(t, path, "claude-code", "marker-7f3a copied", 1780000000000)
+	ingest(t, src, st)
+	if got := ownerTexts(t, st); len(got) != 0 {
+		t.Fatalf("compressed import retained owner turns: %v", got)
+	}
+	if r := ingest(t, src, st); r.Read != 0 {
+		t.Fatalf("unchanged corrected archive was read again: %+v", r)
 	}
 }
 
@@ -228,6 +425,10 @@ func TestKimiMetadataAfterWire(t *testing.T) {
 			}
 			live := kimiPrompt("marker-7f3a continued")
 			live["turnId"] = 1
+			live["time"] = int64(1780000003000)
+			if tc.name == "imported" {
+				kimiImportedState(t, path, "codex", "marker-7f3a continued", 1780000002999)
+			}
 			appendJSONLines(t, path, live)
 			ingest(t, src, st)
 			if got := ownerTexts(t, st); !slices.Equal(got, []string{"marker-7f3a continued"}) {

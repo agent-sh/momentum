@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -82,6 +83,8 @@ type nativeState struct {
 	Rule int `json:",omitempty"`
 	// ImportedFrom preserves a confirmed cross-tool source across partial reads.
 	ImportedFrom string `json:",omitempty"`
+	// ImportedDisplay keeps only the digest of the display observed before any post-import update.
+	ImportedDisplay string `json:",omitempty"`
 	// dir is a Kimi session's directory and wire its agent's file; read says this read has read the session's
 	// metadata (kimiProvenance), and imported that the metadata says Kimi's migration from its older CLI made the
 	// session.
@@ -89,6 +92,11 @@ type nativeState struct {
 	wire     string
 	read     bool
 	imported bool
+	// importOwnerOffset binds the client's latest display to a single wire row.
+	// These observations are local to this read. No prompt text enters the cursor.
+	importOwnerOffset int64
+	importUntouched   bool
+	wireOffset        int64
 	// sources counts the prompt text parts read with a meta.source Kimi is not known to write (kimiInput), until the
 	// reader takes them into its tally.
 	sources int
@@ -100,19 +108,19 @@ type nativeState struct {
 // words (kimiInput) is no new rule: a record read before a change to it keeps its split, since a read from the start
 // decides provenance again from the current metadata and would credit a resumed `kimi -p` run's launcher prompt to
 // him.
-const kimiRule = 2
+const kimiRule = 3
 
-// An old cursor with no provenance rule needs the original full reread. Version 1
-// only needs past rows replaced when the session was imported from another harness.
-// Other version 1 cursors advance at their saved offset. Keep checking for the
+// An old cursor with no provenance rule needs the original full reread. Versions 1 and 2
+// only need past rows replaced when the session was imported from another harness.
+// Other cursors advance at their saved offset. Keep checking for the
 // importer's marker because it writes state.json after the wire. A later native
 // lastPrompt must never trigger a replay of an earlier launcher prompt.
 func kimiUpgrade(cur store.FileCursor, path string) (reread bool, importedFrom string) {
-	if cur.Compressed || cur.Offset == 0 {
+	if cur.Offset == 0 {
 		return false, ""
 	}
 	var state nativeState
-	if json.Unmarshal(cur.State, &state) != nil || state.Rule < 1 {
+	if (json.Unmarshal(cur.State, &state) != nil || state.Rule < 1) && !cur.Compressed {
 		return true, ""
 	}
 	if state.Rule >= kimiRule {
@@ -122,8 +130,8 @@ func kimiUpgrade(cur store.FileCursor, path string) (reread bool, importedFrom s
 	if identity.Subagent != "" {
 		return false, ""
 	}
-	_, _, _, external := kimiMeta(identity.dir)
-	return external != "", external
+	meta := kimiMeta(identity.dir)
+	return meta.external != "", meta.external
 }
 
 func (s Transcripts) nativeSources() []TranscriptSource {
@@ -282,7 +290,7 @@ func (s Transcripts) readNativeJob(ctx context.Context, j *job, t *tally, add fu
 		}
 		p.cur = store.FileCursor{Source: s.Name(), Path: j.path, Inode: j.inode, FP: j.fp,
 			Compressed: j.packed, Offset: offset, State: kept}
-		if j.packed && final {
+		if j.packed && final && (harness != "kimi" || state.ImportedFrom == "") {
 			p.cur.State = nil
 		}
 		if final && offset == start && j.packed {
@@ -319,6 +327,7 @@ func (s Transcripts) readNativeJob(ctx context.Context, j *job, t *tally, add fu
 		} else if harness == "grok" {
 			evs = state.grok(record)
 		} else {
+			state.wireOffset = offset
 			evs = state.kimi(record)
 			if state.sources > 0 {
 				t.Lock()
@@ -585,19 +594,28 @@ func (s *nativeState) kimi(o map[string]any) []evidence.Event {
 			// The importer can publish its marker after this prompt is read.
 			s.Rule = 1
 		}
-		generated, words, unknown := kimiInput(o["input"], origin, migrated)
-		s.sources += unknown
+		generated, words, unknownSources := kimiInput(o["input"], origin, migrated)
+		s.sources += unknownSources
 		prior := s.Prior
 		out := s.user("kimi", generated, false, false, at, input)
 		s.Prior = prior
-		owner := typed && s.Owner && !copied
-		rest := s.user("kimi", words, owner, typed && !s.Known && !copied, at, input)
-		if copied {
-			// A v1 read may have stored an empty owner turn at this offset.
-			// Keep its place in the replay so PutFiles replaces that row too.
-			if len(out) == 0 && len(rest) == 0 {
-				rest = append(rest, s.event("kimi", evidence.KindHarnessText, "", at))
+		owner, unknown := typed && s.Owner && !copied, typed && !s.Known && !copied
+		if typed && s.ImportedFrom != "" && !copied {
+			// Print mode submits one plain-text prompt. A user steer, a client
+			// attachment or client metadata belongs to the submitting client.
+			owner = kimiClientInput(o) || s.importOwnerOffset == s.wireOffset
+			unknown = !owner && !s.importUntouched
+		}
+		rest := s.user("kimi", words, owner, unknown, at, input)
+		if typed && s.ImportedFrom != "" && !owner && len(out) == 0 && len(rest) == 0 {
+			// Replaying a previously credited empty prompt must replace its owner row.
+			e := s.event("kimi", evidence.KindHarnessText, "", at)
+			if unknown {
+				e.Who, e.Why = evidence.Unknown, "input origin unknown"
 			}
+			rest = append(rest, e)
+		}
+		if copied {
 			for i := range rest {
 				rest[i].Why = "imported from " + s.ImportedFrom
 			}
@@ -834,49 +852,70 @@ func (s *nativeState) kimiProvenance() {
 		return
 	}
 	s.read = true
-	owner, known, imported, external := kimiMeta(s.dir)
-	s.imported = imported
-	if !known || s.ImportedFrom != "" && external == "" {
+	meta := kimiMeta(s.dir)
+	s.importOwnerOffset = -1
+	s.imported = meta.legacy
+	if !meta.known || s.ImportedFrom != "" && meta.external == "" {
 		// A missing marker cannot overturn an import observed at discovery.
 		// Retry the prefix when the metadata becomes available again.
 		s.Rule = 1
 		return
 	}
-	s.ImportedFrom = external
-	s.Owner = owner
-	s.Known = owner || !kimiUndone(s.wire)
+	s.ImportedFrom = meta.external
+	if meta.external != "" {
+		if !meta.importedAt.IsZero() && meta.updatedAt > 0 {
+			s.importUntouched = meta.updatedAt < meta.importedAt.UnixMilli()
+			digest := fmt.Sprintf("%x", sha256.Sum256([]byte(meta.lastPrompt)))
+			if s.importUntouched && meta.hasDisplay {
+				s.ImportedDisplay = digest
+			}
+			if meta.updatedAt > meta.importedAt.UnixMilli() && meta.lastPrompt != "" && digest != s.ImportedDisplay {
+				s.importOwnerOffset = kimiClientDisplayOffset(s.wire, meta.lastPrompt, meta.importedAt.UnixMilli(), s.ImportedDisplay != "")
+			}
+		}
+		return
+	}
+	s.Owner = meta.owner
+	s.Known = meta.owner || !kimiUndone(s.wire)
 }
 
-// kimiMeta reads a session's metadata where Kimi keeps it: its state.json and the state.json of its older
-// session-meta directory. owner says one of them holds a lastPrompt (Kimi reads one that is not a string as
-// none), and known that one of them could be read: a file that is missing, or not one JSON object, is not.
-// imported says one of them marks the session as made by Kimi's migration from its older CLI
-// (custom.imported_from_kimi_cli, which the migration writes and Kimi keeps, into a fork's metadata too).
-// external records the 2.5.2 importer for a Claude Code or Codex session.
-func kimiMeta(dir string) (owner, known, imported bool, external string) {
+type kimiSessionMeta struct {
+	known, owner, legacy bool
+	hasDisplay           bool
+	external, lastPrompt string
+	updatedAt            int64
+	importedAt           time.Time
+}
+
+// Read both locations for native sessions. For an external import, take the display and clocks
+// from the same marked document, preferring the current state.json to its legacy location.
+func kimiMeta(dir string) kimiSessionMeta {
+	var result kimiSessionMeta
 	for _, path := range []string{filepath.Join(dir, "state.json"), filepath.Join(dir, "session-meta", "state.json")} {
 		raw, err := os.ReadFile(path)
 		var meta map[string]json.RawMessage
 		if err != nil || json.Unmarshal(raw, &meta) != nil || meta == nil {
 			continue
 		}
-		known = true
-		var custom struct {
-			Legacy json.RawMessage `json:"imported_from_kimi_cli"`
-			Source json.RawMessage `json:"imported_from"`
+		result.known = true
+		var display string
+		last := bytes.TrimSpace(meta["lastPrompt"])
+		hasDisplay := len(last) > 0 && last[0] == '"' && json.Unmarshal(last, &display) == nil
+		result.owner = result.owner || hasDisplay
+		var custom map[string]json.RawMessage
+		if json.Unmarshal(meta["custom"], &custom) != nil {
+			continue
 		}
-		if json.Unmarshal(meta["custom"], &custom) == nil {
-			imported = imported || string(bytes.TrimSpace(custom.Legacy)) == "true"
-			var source string
-			if json.Unmarshal(custom.Source, &source) == nil && (source == "claude-code" || source == "codex") {
-				external = source
-			}
-		}
-		if last := bytes.TrimSpace(meta["lastPrompt"]); len(last) > 0 && last[0] == '"' {
-			owner = true
+		result.legacy = result.legacy || string(bytes.TrimSpace(custom["imported_from_kimi_cli"])) == "true"
+		var source, at string
+		if result.external == "" && json.Unmarshal(custom["imported_from"], &source) == nil && (source == "claude-code" || source == "codex") {
+			result.external, result.lastPrompt, result.hasDisplay = source, display, hasDisplay
+			_ = json.Unmarshal(custom["imported_at"], &at)
+			result.importedAt, _ = time.Parse(time.RFC3339Nano, at)
+			_ = json.Unmarshal(meta["updatedAt"], &result.updatedAt)
 		}
 	}
-	return owner, known, imported, external
+	return result
 }
 
 // kimiUndone reports a wire that holds an undo of its context (a context.undo or context.undone record), read
