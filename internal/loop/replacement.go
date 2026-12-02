@@ -166,17 +166,12 @@ func (r *Runner) movedPackage(ctx context.Context, c store.Case, p Package, dry 
 			}
 			return true, hold, nil
 		case "MERGED", "CLOSED":
-			if pr.State == "MERGED" || len(p.Hand) > 0 {
-				if err := r.Ship.observeOutgoing(ctx, c, p, pr); err != nil {
-					return true, hold, nil
-				}
-				p, _, err = r.Ship.Load(c.ID)
-				if err != nil {
-					return true, hold, nil
-				}
-				if p.State == Landed {
-					return true, hold, nil
-				}
+			if err := r.Ship.observeOutgoing(ctx, c, p, pr); err != nil {
+				return true, hold, nil
+			}
+			p, _, err = r.Ship.Load(c.ID)
+			if err != nil || p.State == Landed {
+				return true, hold, nil
 			}
 		}
 	}
@@ -203,7 +198,11 @@ func (s *Ship) observeOutgoing(ctx context.Context, c store.Case, p Package, pr 
 			return err
 		}
 	}
-	if pr.State == "MERGED" || pr.State == "CLOSED" && len(cur.Hand) > 0 {
+	if pr.State == "CLOSED" && len(cur.Hand) == 0 {
+		_, err = s.recordClosedLanding(ctx, c, &cur, pr.Head)
+		return err
+	}
+	if pr.State == "MERGED" || pr.State == "CLOSED" {
 		_, err = s.reconcileRequestLocked(ctx, c, cur)
 		return err
 	}
@@ -405,6 +404,19 @@ func (s *Ship) retireRepository(ctx context.Context, c store.Case, p Package, wh
 	pr, err := s.outgoingRequest(ctx, p)
 	if err != nil || pr.State == "OPEN" || pr.State == "FOREIGN" {
 		return p, &shipHold{err: refused("%s%s waits for its pull request or a readable publication receipt", unfinishedPrefix, p.Repo)}
+	}
+	if pr.State == "CLOSED" && len(p.Hand) == 0 {
+		p.PR = pr.URL
+		landed, err := s.recordClosedLanding(ctx, c, &p, pr.Head)
+		if err != nil {
+			return p, &shipHold{err: refused("%s%s waits to verify the closed request on its base", unfinishedPrefix, p.Repo)}
+		}
+		if landed {
+			if err = os.Remove(s.transitionPath(c.ID)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return p, err
+			}
+			return p, &shipHold{err: refused("the outgoing change landed by content; its original measurement comes next")}
+		}
 	}
 	if pr.State == "MERGED" || pr.State == "CLOSED" && len(p.Hand) > 0 {
 		// A person landed this package. The normal hand-landing watcher records the deployed

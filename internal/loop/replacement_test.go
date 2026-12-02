@@ -236,3 +236,36 @@ func TestAStagedReplacementFailsWithoutRemovingOrWithdrawingTheOutgoingPackage(t
 		t.Fatal(err)
 	}
 }
+
+func TestClosedOrdinaryProposalLandedByContentPreventsReplacement(t *testing.T) {
+	for _, path := range []string{"selection", "preparation"} {
+		t.Run(path, func(t *testing.T) {
+			w := newLifeWorld(t)
+			for _, step := range []string{"owner prepare", "check", "propose", "new episode, another repository", "a person closes the request"} {
+				if err := w.event(step); err != nil {
+					t.Fatal(err)
+				}
+			}
+			old, _ := w.load()
+			gitDir := "--git-dir=" + w.f.origin
+			tree := strings.TrimSpace(run(t, w.f.dir, "git", gitDir, "rev-parse", old.Head+"^{tree}"))
+			human := strings.TrimSpace(run(t, w.f.dir, "git", gitDir, "commit-tree", tree, "-p", old.BaseCommit, "-m", "independent synthetic landing"))
+			if human == old.Head {
+				t.Fatal("the test requires a distinct commit")
+			}
+			run(t, w.f.dir, "git", gitDir, "update-ref", "refs/heads/main", human)
+			if path == "selection" {
+				if _, _, _, err := w.r.pick(w.ctx, "failures", w.c.ID, false); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := w.event("pass prepare"); !held(err) {
+				t.Fatalf("preparing over a human landing: %v", err)
+			}
+			now, _ := w.load()
+			c, err := w.st.CaseByID(w.ctx, w.c.ID)
+			if err != nil || now.Generation != old.Generation || now.State != Landed || len(now.Landed) != 1 || now.Landed[0] != human || c.Status == store.CaseTesting {
+				t.Fatalf("independent landing lost its deployment: package %+v, case %s", now, c.Status)
+			}
+		})
+	}
+}

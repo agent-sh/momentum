@@ -243,15 +243,8 @@ func (s *Ship) reconcileRequestLocked(ctx context.Context, c store.Case, p Packa
 		}
 		return p, s.landHandAt(ctx, c, &p, pr.MergeCommit.OID, at, reached)
 	case "CLOSED":
-		// a person who lands a rebased head by a push to the default branch and then closes the request landed it all
-		// the same: the change's files on the default branch as the proposal has them say so
-		if commit, at, landed, err := s.landedByContent(ctx, p, pr.Head); err != nil {
+		if landed, err := s.recordClosedLanding(ctx, c, &p, pr.Head); err != nil || landed {
 			return p, err
-		} else if landed {
-			if err := s.caseNoteOnce(ctx, caseID, "landed by content", fmt.Sprintf("%s was closed, and %s holds its change's files as proposed at %s", p.PR, p.Base, commit)); err != nil {
-				return p, err
-			}
-			return p, s.landHandAt(ctx, c, &p, commit, at, s.now())
 		}
 		p.State = Withdrawn
 		p.ClosedProposals++
@@ -261,6 +254,19 @@ func (s *Ship) reconcileRequestLocked(ctx context.Context, c store.Case, p Packa
 		return s.withdrawHand(ctx, c, p)
 	}
 	return p, refused("the hand landing's pull request %s is %q", p.PR, pr.State)
+}
+
+// A CLOSED forge state also covers a person who independently committed the same
+// change. Read the intended base and preserve the outgoing plan for measurement.
+func (s *Ship) recordClosedLanding(ctx context.Context, c store.Case, p *Package, requestHead string) (bool, error) {
+	commit, at, landed, err := s.landedByContent(ctx, *p, requestHead)
+	if err != nil || !landed {
+		return false, err
+	}
+	if err = s.caseNoteOnce(ctx, c.ID, "landed by content", fmt.Sprintf("%s was closed, and %s holds its change's files as proposed at %s", p.PR, p.Base, commit)); err != nil {
+		return false, err
+	}
+	return true, s.landHandAt(ctx, c, p, commit, at, s.now())
 }
 
 // finishHand deploys a package landed by hand whose case is still in testing; each step is safe to repeat.
@@ -421,18 +427,21 @@ func (s *Ship) landedByContent(ctx context.Context, p Package, requestHead strin
 	if _, err := s.git(ctx, p.Host, "fetch", "--quiet", "origin", p.Base); err != nil {
 		return "", time.Time{}, false, err
 	}
-	heads := []string{firstOf(p.Head, p.PublishedHead)}
-	if n := prNumber(p.PR); commitRe.MatchString(requestHead) && requestHead != heads[0] && n != "" {
-		// a person's own version of the request, which they may have pushed instead
-		if _, err := s.git(ctx, p.Host, "fetch", "--quiet", "origin", "refs/pull/"+n+"/head"); err == nil {
-			heads = append(heads, requestHead)
-		}
+	ours := firstOf(p.Head, p.PublishedHead)
+	if commit, at, landed, err := s.holdsFiles(ctx, p, ours); err != nil || landed {
+		return commit, at, landed, err
 	}
-	for _, head := range heads {
-		commit, at, landed, err := s.holdsFiles(ctx, p, head)
-		if err != nil || landed {
-			return commit, at, landed, err
+	if n := prNumber(p.PR); commitRe.MatchString(requestHead) && requestHead != ours && n != "" {
+		// a person's own version of the request, which they may have pushed instead
+		if _, err := s.git(ctx, p.Host, "cat-file", "-e", requestHead+"^{commit}"); err != nil {
+			if _, err = s.git(ctx, p.Host, "fetch", "--quiet", "origin", "refs/pull/"+n+"/head"); err != nil {
+				return "", time.Time{}, false, err
+			}
+			if _, err = s.git(ctx, p.Host, "cat-file", "-e", requestHead+"^{commit}"); err != nil {
+				return "", time.Time{}, false, err
+			}
 		}
+		return s.holdsFiles(ctx, p, requestHead)
 	}
 	return "", time.Time{}, false, nil
 }
