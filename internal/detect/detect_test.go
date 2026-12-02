@@ -147,6 +147,11 @@ func TestAFailureIsKeyedByItsOriginAndWords(t *testing.T) {
 		{"claude", "Bash", "PreToolUse:Bash hook error: Error: the command touches main", "guard:hook:error: the command touches main"},
 		{"claude", "Bash", "PreToolUse:Bash hook error: Command blocked: the command touches main", "guard:hook:command blocked: the command touches main"},
 		{"claude", "Bash", "PreToolUse:Bash hook error: the command was blocked: it touches main", "guard:hook:the command was blocked: it touches main"},
+		// a REPL script's inner call: Claude Code puts "Permission denied for TOOL: " before the hook's deny
+		{"claude", "Bash", "Permission denied for Bash: PreToolUse:Bash hook error: deep-scan guard: `find /` reads every disk",
+			"guard:deep-scan-guard:Q reads every disk"},
+		{"claude", "Bash", "Permission denied for Bash: PreToolUse:Bash hook error: the stop rule held this command once, before it ran.\n- a past note",
+			"guard:hook:the stop rule held this command once, before it ran"},
 		// the harness's own refusals, by their kind
 		{"claude", "Bash", "This agent is isolated in the worktree /w/a, but this command names git in a form too complex",
 			"harness:claude:this agent is isolated in the worktree P, but this command names git in a form"},
@@ -217,6 +222,37 @@ func TestAFailureIsKeyedByItsOriginAndWords(t *testing.T) {
 		{"claude", "mcp__agent-chrome-bridge__chrome_navigate", "No tab with id: 123456789.", ""},
 		{"claude", "mcp__agent-chrome-bridge__chrome_close_tab", "Error: No tab with id: 123456789.", ""},
 		{"claude", "mcp__agent-chrome-bridge__chrome_new_tab", "Chrome bridge extension is not connected", "mcp:agent-chrome-bridge:chrome bridge extension is not connected"},
+		// the REPL's bare ShellError is no failure of its own: the inner Bash call it rethrows keeps its key; a ShellError
+		// with words of its own still is one
+		{"claude", "REPL", "ShellError: Command failed with exit code 128:", ""},
+		{"claude", "REPL", "ShellError: Command failed with exit code 2:", ""},
+		{"claude", "Bash", "Exit code 1 cat: /w/a.txt: No such file or directory", "miss:exec:/w/a.txt"},
+		{"claude", "REPL", "ShellError: [still running] The command did not finish within its 600s timeout.",
+			"tool:repl:shellerror: [still running] the command did not finish within its Ns timeout"},
+		// Claude Code's result for a REPL job the agent aborted is no failure; a REPL script's own error still is,
+		// and so is another tool's interruption
+		{"claude", "REPL", "Interrupted", ""},
+		{"claude", "REPL", "<tool_use_error>Interrupted</tool_use_error>", ""},
+		{"claude", "REPL", "TypeError: x is not a function", "tool:repl:typeerror: x is not a function"},
+		{"claude", "REPL", "Interrupted while waiting for x", "tool:repl:interrupted while waiting for x"},
+		{"claude", "Agent", "Interrupted", "tool:agent:interrupted"},
+		// a REPL script that failed to parse is the agent's own mistake, which the REPL refused and explained; a
+		// script that ran and threw still is a failure
+		{"claude", "REPL", "Syntax error, so nothing ran", ""},
+		{"claude", "REPL", "<tool_use_error>Syntax error, so nothing ran</tool_use_error>", ""},
+		{"claude", "REPL", `The script did not run: it failed to parse at line 7:27 Expected ")" but found "each"`, ""},
+		{"claude", "REPL", "Nothing ran: it would overwrite a name that is already taken here", "tool:repl:nothing ran: it would overwrite a name that is already taken here"},
+		// a REPL script's write the rulebook reviewer held is no failure; the REPL's other errors still are
+		{"claude", "REPL", "Error: write /h/u/.claude/projects/p/memory/note.md: rulebook: a reviewer checked this memory note against the conversation and could not confirm it (round 1): The quote widens the scope.", ""},
+		{"claude", "REPL", "Error: write /h/u/.claude/projects/p/memory/note.md: rulebook: a reviewer checked this memory note against the conversation and could not confirm it (round 2): It calls a choice a ruling.", ""},
+		{"claude", "REPL", "Error: write /h/u/a.txt: EACCES: permission denied", "tool:repl:error: write P: eacces: permission denied"},
+		// Claude Code's REPL notice that a command outran its timeout and runs on in the background is no failure;
+		// a REPL script's own error still is
+		{"claude", "REPL", "ShellError: [still running] The command did not finish within its 600s timeout. It was NOT killed: it continues as background task bx7k2q9, and its output streams to /x/tasks/bx7k2q9.output.", ""},
+		{"claude", "REPL", "ShellError: [still running] The command did not finish within its 300s timeout. It was NOT killed: it continues as background task bx7k2q9.", ""},
+		{"claude", "REPL", "ShellError: exit 1: boom", "tool:repl:shellerror: exit N: boom"},
+		{"claude", "REPL", "ShellError: [still running] The user moved the command to the background. It was NOT killed: it continues as background task bx7k2q9.",
+			"tool:repl:shellerror: [still running] the user moved the command to the background"},
 		// Codex: a script's error, its commands under either header, the stdin it writes
 		{"codex", "exec", `Script failed Wall time 0.1 seconds Output: Script error: exec_command failed: CreateProcess { message: "Rejected(rm -f)" }`,
 			"tool:exec:exec_command failed: createprocess { message: Q }"},
@@ -2534,5 +2570,58 @@ func TestAQueuedNudgeIsNone(t *testing.T) {
 				t.Fatalf("the nudge counted %v, want %v (nudges at %v)", got, row.counts, nudgedAt(t, st))
 			}
 		})
+	}
+}
+
+// Claude Code's WebFetch names only the address a site refused: refusals from different hosts share no key, the
+// same host twice does, and a refusal whose call names no host is keyed by nothing, not by its masked words. The
+// addresses and hosts are synthetic: built from numbers, and hosts with no domain.
+func TestAWebFetchRefusalIsKeyedByItsHost(t *testing.T) {
+	addr := func(a, b, c, d, port int) string { return fmt.Sprintf("%d.%d.%d.%d:%d", a, b, c, d, port) }
+	refused := func(a, b, c, d, port int) string { return "connect ECONNREFUSED " + addr(a, b, c, d, port) }
+	call := func(host, path string) string { return `{"url":"https://` + host + `/` + path + `","prompt":"p"}` }
+	for _, c := range []struct{ tool, text, call, want string }{
+		{"WebFetch", refused(10, 1, 2, 3, 443), call("sitea", "x"), "host:webfetch:sitea"},
+		{"WebFetch", refused(10, 1, 2, 3, 443), call("SiteA", "other"), "host:webfetch:sitea"},
+		{"WebFetch", refused(10, 4, 5, 6, 443), call("siteb", ""), "host:webfetch:siteb"},
+		{"WebFetch", "connect ETIMEDOUT " + addr(10, 7, 8, 9, 443), call("sitec", "y"), "host:webfetch:sitec"},
+		{"WebFetch", refused(127, 0, 0, 1, 443), call("sited", ""), "host:webfetch:sited"},
+		{"WebFetch", refused(10, 1, 2, 3, 443), "", ""},
+		{"WebFetch", refused(10, 1, 2, 3, 443), `{"url":"https://site`, ""},
+		// another tool's refusal is a local service's that went down: its words
+		{"mcp__web-tools__fetch", refused(127, 0, 0, 1, 8080), "", "mcp:web-tools:connect econnrefused N:N"},
+	} {
+		k, ok := FailureOf("claude", c.tool, c.text, c.call)
+		got := k.String()
+		if !ok {
+			got = ""
+		}
+		if got != c.want {
+			t.Errorf("%s %q %q:\n got %q\nwant %q", c.tool, c.text, c.call, got, c.want)
+		}
+	}
+	// the mistakes log keeps no call for a tool error: two sites' refusals there share no key, as none gets one
+	for _, s := range []string{"WebFetch: " + refused(10, 1, 2, 3, 443), "WebFetch: " + refused(10, 4, 5, 6, 443), "WebFetch: " + refused(127, 0, 0, 1, 443)} {
+		if k, ok := MistakeKey("tool-error", "WebFetch", s); ok {
+			t.Errorf("mistakes row %q with no URL keyed %q", s, k.String())
+		}
+	}
+	// its other errors of no response: by the call's host, else their words as before
+	for _, c := range []struct{ text, call, want string }{
+		{"read ECONNRESET", call("sitee", "a"), "host:webfetch:sitee"},
+		{"timeout of 60000ms exceeded", call("sitef", ""), "host:webfetch:sitef"},
+		{"Socket is closed", call("siteg", ""), "host:webfetch:siteg"},
+		{"getaddrinfo ENOTFOUND siteh", call("siteh", ""), "host:webfetch:siteh"},
+		{"read ECONNRESET", "", "tool:webfetch:read econnreset"},
+		{"timeout of 60000ms exceeded", "", "tool:webfetch:timeout of Nms exceeded"},
+	} {
+		k, ok := FailureOf("claude", "WebFetch", c.text, c.call)
+		got := k.String()
+		if !ok {
+			got = ""
+		}
+		if got != c.want {
+			t.Errorf("WebFetch %q %q:\n got %q\nwant %q", c.text, c.call, got, c.want)
+		}
 	}
 }

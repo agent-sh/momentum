@@ -676,7 +676,8 @@ func harnessName(h string) string {
 
 var (
 	// hookRe is a hook that blocked a call: Claude Code's "PreToolUse:TOOL hook error: ", then what the hook said.
-	hookRe = regexp.MustCompile(`(?is)^pretooluse:\S+ hook error:\s*(.*)`)
+	// A call a REPL script makes gets the denial behind "Permission denied for TOOL: ".
+	hookRe = regexp.MustCompile(`(?is)^(?:permission denied for \S+:\s*)?pretooluse:\S+ hook error:\s*(.*)`)
 	// hookNameRe is how a hook's message names it: Claude Code's brackets around the hook's command, or a name of
 	// the hook's own, lower case (a dashed word, or a word and guard or gate). A message's first words that end in a
 	// colon ("Error: ", "Command blocked: ") name no hook.
@@ -1226,6 +1227,39 @@ var notRunningRe = regexp.MustCompile(`^(?:<tool_use_error>)?Task \S+ is not run
 // closedTabRe is agent-chrome-bridge's answer to a call on a tab that closed before the agent used its id again.
 var closedTabRe = regexp.MustCompile(`^(?:Error: )?No tab with id: \d+\b`)
 
+// replShellRe is the bare record Claude Code writes for a REPL script whose $ shell call exited nonzero: the exit
+// code and nothing else. A ShellError that carries the command's output or the script's report is none.
+var replShellRe = regexp.MustCompile(`^ShellError: Command failed with exit code \d+:?\s*$`)
+
+// replUndefinedRe is the exception a script the agent sent to Claude Code's REPL threw when it read a property of
+// a value that was undefined or null: JavaScriptCore's "TypeError: undefined is not an object", alone in the
+// virtual repl-error echo Claude Code writes, or opening the REPL's own report. The REPL ran the script and said
+// where it threw; the bug is the script's (an index past an array's end, a lookup that found nothing). The REPL's
+// own errors (a tool it refused, a script that did not run, a context it lost) are none.
+var replUndefinedRe = regexp.MustCompile(`^(?:<repl-output>\s*)?(?:<error>)?TypeError: (?:undefined|null) is not an object\b`)
+
+// replAbortRe is the result Claude Code writes itself for a REPL job the agent aborted through running()...abort():
+// the whole result is the one word. A REPL script's own error has more words.
+var replAbortRe = regexp.MustCompile(`^(?:<tool_use_error>)?Interrupted(?:</tool_use_error>)?$`)
+
+// replParseRe is Claude Code's answer to a REPL script that failed to parse: the record it writes for the call
+// itself, and the parser's own message that says where. A script that ran and threw is none.
+var replParseRe = regexp.MustCompile(`^(?:<tool_use_error>)?(?:Syntax error, so nothing ran|The script did not run: it failed to parse)`)
+
+// rulebookHoldRe is the rulebook mod's hold of a memory note its reviewer could not confirm against the
+// conversation, or found wrong, at a numbered round: nothing was written, and the agent revises the note and saves it.
+var rulebookHoldRe = regexp.MustCompile(`^(?:<tool_use_error>)?rulebook: a reviewer checked this memory note against the conversation and (?:could not confirm it|found it wrong) \(round \d+\)`)
+
+// replRulebookHoldRe is Claude Code's REPL re-raising a write() its script made that the rulebook mod's reviewer
+// held: the note stretched what the owner said, nothing was written, and the agent saves it again. The hold is
+// already recorded as its own deny on the Write.
+var replRulebookHoldRe = regexp.MustCompile(`^(?:<tool_use_error>)?Error: write \S+: rulebook: a reviewer checked this memory note against the conversation and could not confirm it \(round \d+\)`)
+
+// replRunningRe is Claude Code's REPL notice that a shell command its script waited on outran its timeout and moved
+// to a background task, not killed: the harness tells the agent when it ends. The command's own Bash result is no
+// error. A command the user moved to the background, or the notice inside the REPL's output, is none.
+var replRunningRe = regexp.MustCompile(`^(?:<tool_use_error>)?ShellError: \[still running\] The command did not finish within its \d+s timeout\. It was NOT killed`)
+
 // toolKey keys a tool's error by its origin and words. A quota that ran out (quotaRe) has no key: it renews by
 // itself and is no fault of the tool, so its case would hold evidence nobody can act on. Nor has a stop of a task
 // that is not running (notRunningRe): what the stop wanted already holds. Nor has agent-chrome-bridge's call on a
@@ -1233,7 +1267,10 @@ var closedTabRe = regexp.MustCompile(`^(?:Error: )?No tab with id: \d+\b`)
 // (unansweredHost) is keyed host:TOOL by its URL's host: its words, the URL masked, are the same for every site. A
 // fetch the site answered with an error status (answeredRe) is no failure for a 404 or a 410, a URL that is not
 // there, since the tool worked; any other status is keyed host:TOOL by the status and the host of the URL its words
-// or its call (as the store keeps it) name, and by its words when neither names one.
+// or its call (as the store keeps it) name, and by its words when neither names one. Claude Code's WebFetch's
+// refusal (refusedRe) names only an address: keyed host:TOOL by its call's URL's host, and not at all without one.
+// Its other errors of no response (noAnswerRe: a reset, a name that did not resolve, a timeout, a closed socket) are
+// keyed host:TOOL by its call's URL's host, and by their words when the call names none.
 func toolKey(tool, origin, msg, call string) (FailureKey, bool) {
 	if quotaRe.MatchString(msg) {
 		return FailureKey{}, false
@@ -1244,12 +1281,36 @@ func toolKey(tool, origin, msg, call string) (FailureKey, bool) {
 	if origin == "mcp:agent-chrome-bridge" && closedTabRe.MatchString(msg) {
 		return FailureKey{}, false
 	}
+	// REPL wrappers can report a script outcome or repeat a failure the underlying tool already recorded.
+	if origin == "tool:repl" && (replShellRe.MatchString(msg) || replUndefinedRe.MatchString(msg) ||
+		replAbortRe.MatchString(strings.TrimSpace(msg)) || replParseRe.MatchString(msg) ||
+		replRulebookHoldRe.MatchString(msg) || replRunningRe.MatchString(msg)) {
+		return FailureKey{}, false
+	}
+	if origin == "tool:write" && rulebookHoldRe.MatchString(msg) {
+		return FailureKey{}, false
+	}
 	// An MCP server that opens its error with a markdown heading says what failed on the next line. The sources
 	// read past it before they fold a result onto one line; an error kept with its lines (inside a JSON reply)
 	// is read past it here.
 	msg = firstClause(toolresult.PastHeadings(tool, msg))
 	if h := unansweredHost(msg); h != "" {
 		return FailureKey{Origin: "host:" + slug(tool, 30), Text: h}, true
+	}
+	// Claude Code's WebFetch names only the address a site refused or never answered on: keyed by the host its call's
+	// URL names, else not at all, since the address masked is the same words for every site.
+	if origin == "tool:webfetch" && refusedRe.MatchString(msg) {
+		u, _, _ := callField(call, map[string]bool{"url": true})
+		if h := urlHost(u); h != "" {
+			return FailureKey{Origin: "host:" + slug(tool, 30), Text: h}, true
+		}
+		return FailureKey{}, false
+	}
+	if origin == "tool:webfetch" && noAnswerRe.MatchString(msg) {
+		u, _, _ := callField(call, map[string]bool{"url": true})
+		if h := urlHost(u); h != "" {
+			return FailureKey{Origin: "host:" + slug(tool, 30), Text: h}, true
+		}
 	}
 	if m := answeredRe.FindStringSubmatch(msg); m != nil {
 		var status, u string
@@ -1288,6 +1349,16 @@ var answeredRe = regexp.MustCompile(`(?i)\bnon 2xx status code \(([45]\d\d) [a-z
 // "Failed to fetch URL due to network error: URL". A status the site answered with is none.
 var unansweredRe = regexp.MustCompile(`(?i)(?:\berror sending request for url \(|\bfailed to fetch url due to network error: )(https?://[^\s()]+)`)
 
+// refusedRe is Claude Code's WebFetch's error that the site's address refused or did not answer its connection,
+// Node's "connect ECONNREFUSED ADDRESS:PORT" or "connect ETIMEDOUT ADDRESS:PORT". It names no host: the address is the
+// remote site's, whatever it resolved to, loopback included.
+var refusedRe = regexp.MustCompile(`(?i)^connect (?:econnrefused|etimedout) \[?[0-9a-f.:]+\]?:\d+$`)
+
+// noAnswerRe is Claude Code's WebFetch's other errors that the site gave no response: Node's "read ECONNRESET",
+// "getaddrinfo ENOTFOUND HOST" or "getaddrinfo EAI_AGAIN HOST", axios's "timeout of Nms exceeded" and "Socket is
+// closed". Their words name the host at most, and a reset or a timeout names none.
+var noAnswerRe = regexp.MustCompile(`(?i)^(?:read econnreset|getaddrinfo (?:enotfound|eai_again) \S+|timeout of \d+ ?ms exceeded|socket is closed)$`)
+
 // unansweredHost is the host of the URL a fetch that got no response names (unansweredRe), lower case, its port and
 // user info off, or "" when the error is none or no host parses from its URL.
 func unansweredHost(msg string) string {
@@ -1322,6 +1393,7 @@ func toolOrigin(tool string) string {
 // error's first line. A deny or a hold is a guard's, as a tool_use_error of Claude Code's is; a model's refusal is
 // keyed by what it said; a turn's error by the harness; a row that says no more than an exit code is not keyed, nor a
 // read that found no file: the store keeps none of the log's input for a tool error, so no call names its path.
+// So a WebFetch refusal of the log, which names only an address, gets no key.
 func MistakeKey(kind, tool, summary string) (FailureKey, bool) {
 	text := strings.TrimSpace(strings.TrimPrefix(summary, tool+":"))
 	switch kind {
