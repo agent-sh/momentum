@@ -326,6 +326,77 @@ func TestKimiImportedDisplayDoesNotCreditAnotherReadOfTheSameWords(t *testing.T)
 	}
 }
 
+func TestKimiImportedStringAndTextPartPromptsShareADisplay(t *testing.T) {
+	const typed = "marker-7f3a typed"
+	const other = "marker-7f3a elsewhere"
+	parts := func(s string) any { return kimiPrompt(s)["input"] }
+	for _, tc := range []struct {
+		name   string
+		input  []any
+		owners []string
+	}{
+		{"scalar continuation", []any{"  marker-7f3a\n typed "}, []string{typed}},
+		{"scalar before a matching text part", []any{other, parts(typed)}, []string{typed}},
+		{"scalar after a matching text part", []any{parts(typed), other}, []string{typed}},
+		{"text part before a matching scalar", []any{parts(other), typed}, []string{typed}},
+		{"identical scalar and text part", []any{typed, parts(typed)}, nil},
+		{"scalar caption and literal text collide", []any{typed + " " + kimiNoteOpen + " example</system>", parts(typed)}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			path := filepath.Join(home, ".kimi-code", "sessions", "fixture", "run", "agents", "main", "wire.jsonl")
+			rows := []map[string]any{kimiPrompt("marker-7f3a copied")}
+			for i, input := range tc.input {
+				row := kimiPrompt("")
+				row["input"], row["turnId"], row["time"] = input, i+1, int64(1780000003000+i*1000)
+				rows = append(rows, row)
+			}
+			writeJSONLines(t, path, rows...)
+			kimiImportedState(t, path, "codex", typed, 1780000005000)
+			st := openStore(t)
+			ingest(t, transcripts(home), st)
+			if got := ownerTexts(t, st); !slices.Equal(got, tc.owners) {
+				t.Fatalf("owner turns %q, want %q", got, tc.owners)
+			}
+		})
+	}
+}
+
+func TestKimiUnknownRowOnlyConflictsAfterTheCopiedDisplayObservation(t *testing.T) {
+	const copied = "marker-7f3a copied"
+	const typed = "marker-7f3a resumed"
+	for _, read := range []string{"same batch", "separate reads", "unknown after observation"} {
+		t.Run(read, func(t *testing.T) {
+			home := t.TempDir()
+			path := filepath.Join(home, ".kimi-code", "sessions", "fixture", "run", "agents", "main", "wire.jsonl")
+			writeJSONLines(t, path, kimiPrompt(copied))
+			kimiImportedState(t, path, "codex", copied, 1780000000000)
+			st, src := openStore(t), transcripts(home)
+			if read != "same batch" {
+				ingest(t, src, st)
+			}
+			unknown := kimiPrompt("")
+			unknown["input"] = []any{map[string]any{"type": "text", "text": "generated", "meta": map[string]any{"source": "future writer"}}}
+			unknown["turnId"], unknown["time"] = 1, int64(1780000003000)
+			appendJSONLines(t, path, unknown)
+			want := []string{typed}
+			if read == "unknown after observation" {
+				want = nil // Either live row could have supplied the changed display.
+			} else {
+				ingest(t, src, st) // The copied display was still current after this row existed.
+			}
+			live := kimiPrompt(typed)
+			live["turnId"], live["time"] = 2, int64(1780000004000)
+			kimiImportedState(t, path, "codex", typed, 1780000003999)
+			appendJSONLines(t, path, live)
+			ingest(t, src, st)
+			if got := ownerTexts(t, st); !slices.Equal(got, want) {
+				t.Fatalf("owner turns after the display changed: %q, want %q", got, want)
+			}
+		})
+	}
+}
+
 func TestKimiDisplayCollisionNeverCreditsTheLiteralPrintPrompt(t *testing.T) {
 	const words = "marker-7f3a text"
 	text := func(s string) any { return map[string]any{"type": "text", "text": s} }

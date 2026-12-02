@@ -29,9 +29,10 @@ func kimiClientInput(row map[string]any) bool {
 }
 
 // A session holds one latest client display. It can attest to one numbered prompt, not to
-// all the rows a catch-up read sees. Read the wire including its already-ingested prefix:
-// an identical earlier display or a clipped collision makes the two senders indistinguishable.
-func kimiClientDisplayOffset(wire, display string, importedAt int64, observedCopiedDisplay bool) int64 {
+// all the rows a catch-up read sees. A row read while the copied display was still
+// current cannot have supplied a later change. Past that observation, even rows
+// already ingested can share the new display. With no observation, check every row.
+func kimiClientDisplayOffset(wire, display string, importedAt, observedThrough int64) int64 {
 	f, err := evidence.Open(wire)
 	if err != nil {
 		return -1
@@ -40,7 +41,7 @@ func kimiClientDisplayOffset(wire, display string, importedAt int64, observedCop
 	rd := bufio.NewReaderSize(f, 64<<10)
 	matched := int64(-1)
 	// For a longer display the importer itself cannot have supplied it.
-	couldBeCopied := !observedCopiedDisplay && kimiUTF16Prefix(display, 200) == display
+	couldBeCopied := observedThrough < 0 && kimiUTF16Prefix(display, 200) == display
 	// A cut surrogate in the imported string has already decoded as U+FFFD.
 	// The original wire text still contains the full character instead.
 	if couldBeCopied && strings.ContainsRune(display, '\uFFFD') {
@@ -67,7 +68,7 @@ func kimiClientDisplayOffset(wire, display string, importedAt int64, observedCop
 						strings.Contains(text, "are below and earlier turns are only in the full history.")) {
 						return -1
 					}
-				} else if (kind == "turn.prompt" || kind == "turn.steer") && number(row, "time") >= importedAt {
+				} else if (kind == "turn.prompt" || kind == "turn.steer") && offset > observedThrough && number(row, "time") >= importedAt {
 					text, known := kimiWireDisplay(row)
 					if !known || text == display && matched >= 0 {
 						return -1
@@ -121,7 +122,11 @@ func kimiWireDisplay(row map[string]any) (string, bool) {
 	if text == nil {
 		parts, ok := row["input"].([]any)
 		if !ok {
-			return "", false
+			plain, ok := row["input"].(string)
+			if !ok {
+				return "", false
+			}
+			parts = []any{map[string]any{"type": "text", "text": plain}}
 		}
 		for _, entry := range parts {
 			p := object(entry)

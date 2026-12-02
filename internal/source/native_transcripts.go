@@ -83,8 +83,10 @@ type nativeState struct {
 	Rule int `json:",omitempty"`
 	// ImportedFrom preserves a confirmed cross-tool source across partial reads.
 	ImportedFrom string `json:",omitempty"`
-	// ImportedDisplay keeps only the digest of the display observed before any post-import update.
-	ImportedDisplay string `json:",omitempty"`
+	// ImportedDisplay keeps the digest of the copied display. ImportedDisplayOffset
+	// is a wire byte known to exist before that display was observed.
+	ImportedDisplay       string `json:",omitempty"`
+	ImportedDisplayOffset int64  `json:",omitempty"`
 	// dir is a Kimi session's directory and wire its agent's file; read says this read has read the session's
 	// metadata (kimiProvenance), and imported that the metadata says Kimi's migration from its older CLI made the
 	// session.
@@ -97,6 +99,7 @@ type nativeState struct {
 	importOwnerOffset int64
 	importUntouched   bool
 	wireOffset        int64
+	plainWireSize     int64 // bytes present at discovery, before the display is read
 	// sources counts the prompt text parts read with a meta.source Kimi is not known to write (kimiInput), until the
 	// reader takes them into its tally.
 	sources int
@@ -258,6 +261,9 @@ func (s Transcripts) readNativeJob(ctx context.Context, j *job, t *tally, add fu
 		// The session's metadata is provenance, read at the first prompt that needs it (kimiProvenance).
 		// Current metadata wins over the saved cursor.
 		state.Owner, state.Known = false, false
+		if !j.packed {
+			state.plainWireSize = j.info.Size()
+		}
 		if offset == 0 {
 			state.Rule = kimiRule
 			state.ImportedFrom = j.native.importedFrom
@@ -868,9 +874,16 @@ func (s *nativeState) kimiProvenance() {
 			digest := fmt.Sprintf("%x", sha256.Sum256([]byte(meta.lastPrompt)))
 			if s.importUntouched && meta.hasDisplay {
 				s.ImportedDisplay = digest
+				// For a compressed wire only the current, already-read row gives
+				// a plaintext position. A plain wire also has its size at discovery.
+				s.ImportedDisplayOffset = max(s.wireOffset, s.plainWireSize-1)
 			}
 			if meta.updatedAt > meta.importedAt.UnixMilli() && meta.lastPrompt != "" && digest != s.ImportedDisplay {
-				s.importOwnerOffset = kimiClientDisplayOffset(s.wire, meta.lastPrompt, meta.importedAt.UnixMilli(), s.ImportedDisplay != "")
+				observedThrough := int64(-1)
+				if s.ImportedDisplay != "" {
+					observedThrough = s.ImportedDisplayOffset
+				}
+				s.importOwnerOffset = kimiClientDisplayOffset(s.wire, meta.lastPrompt, meta.importedAt.UnixMilli(), observedThrough)
 			}
 		}
 		return
