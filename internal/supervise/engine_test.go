@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -92,6 +93,9 @@ func TestPromiseWaitsForTheExactLivePeer(t *testing.T) {
 		{"self alone", "", "worker", "I'll continue when worker replies.", false},
 		{"service", "worker", "leader", "I'll continue once CI confirms.", false},
 		{"prefix only", "parser", "leader", "I'll continue when parser fix replies.", false},
+		{"historical wait and independent step", "worker", "leader", "I was waiting for worker's reply. I'll start the independent build now.", false},
+		{"current wait and independent step", "worker", "leader", "Waiting for worker's reply. I'll start the independent build now.", false},
+		{"current wait and dependent next step", "worker", "leader", "Waiting for worker's reply. Then I'll resume the build.", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			now := t0.Add(20 * time.Minute)
@@ -116,6 +120,54 @@ func TestPromiseWaitsForTheExactLivePeer(t *testing.T) {
 				t.Errorf("promise decision %v, want waiting for peer %v: %+v", promiseSeen, tc.wait, lines)
 			}
 		})
+	}
+}
+
+func TestEpisodeOpeningUsesOnlyARecordedSendByTheTurn(t *testing.T) {
+	text := Marker + " continue the work"
+	turn := t0.Add(10 * time.Minute)
+	for _, tc := range []struct {
+		name  string
+		sends []sent
+		want  time.Time
+	}{
+		{"claimed without a send", nil, time.Time{}},
+		{"only a future send", []sent{{at: turn.Add(time.Second), text: text}}, time.Time{}},
+		{"earlier matching send", []sent{{at: t0, text: text}, {at: turn.Add(time.Second), text: text}}, t0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := erroring()
+			lands(s, text, turn, false)
+			h := past{texts: []string{text}, sends: tc.sends}
+			if got := h.began(s); !got.Equal(tc.want) {
+				t.Fatalf("opener %s, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestAClosedRuleOnlyNotesASuppressedSendWhenDue(t *testing.T) {
+	now := t0.Add(time.Second)
+	st := testStore(t)
+	sv := supervisor(st, &fakeSender{}, &now)
+	s := erroring()
+	c := store.Event{Source: store.Supervise, SourceKey: "case-fixture", Kind: KindCase, Actor: store.ActorDetector,
+		Session: s.Key, TS: t0, Meta: meta(map[string]any{"rule": RuleTransient, "stop_at": t0.UnixMilli(), "why": reasonNoWay})}
+	if _, err := st.Put(t.Context(), []store.Event{c}); err != nil {
+		t.Fatal(err)
+	}
+	for _, due := range []bool{false, true} {
+		if due {
+			now = t0.Add(20 * time.Minute)
+		}
+		lines, err := sv.Run(t.Context(), []*sessions.Session{s}, map[int]uint64{42: 9})
+		if err != nil || len(lines) != 1 || lines[0].Verdict != Case {
+			t.Fatalf("closed rule: %+v, %v", lines, err)
+		}
+		hasNote := slices.ContainsFunc(events(t, st, KindSkip), func(e store.Event) bool { return strings.Contains(e.Summary, "a case is open for this stop") })
+		if hasNote != due {
+			t.Fatalf("suppressed-send note before/after due: %t, want %t", hasNote, due)
+		}
 	}
 }
 

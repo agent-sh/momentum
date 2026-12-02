@@ -233,15 +233,28 @@ func CutShort(words string) bool { return reCutShort.MatchString(words) }
 // Read the literal text between the wait and the reply. Session names can include
 // spaces, punctuation and non-ASCII letters. Only a name on the live scan counts.
 var peerWaitPattern = regexp.MustCompile(`(?i)\b(?:waiting (?:for|on) (.+?)(?:['’]s (?:answer|reply|message)| to (?:answer|reply|respond))|(?:when|once|after) (.+?) (?:says|replies|answers|responds|confirms))\b`)
+var currentPeerWait = regexp.MustCompile(`(?i)^(?:(?:i['’]m|i am|we['’]re|we are) )?(?:still )?waiting (?:for|on) `)
+var linkedPeerStep = regexp.MustCompile(`(?i)^(?:then\b|after (?:that|the reply|the answer)\b|once (?:it|they) (?:arrives?|repl(?:y|ies)|responds?)\b)`)
 
 func waitsForPeer(words string, names map[string][]string, key string) bool {
-	for _, sentence := range lastSentences(words, 2) {
-		for _, match := range peerWaitPattern.FindAllStringSubmatch(sentence, -1) {
-			name := strings.ToLower(match[1] + match[2])
-			for _, peer := range names[name] {
-				if peer != key {
-					return true
-				}
+	quote := Promise(words)
+	if quote == "" {
+		return false
+	}
+	wait := quote
+	// A separate wait qualifies the promised step only when it is current and
+	// the promise explicitly follows it. An earlier wait does not block new work.
+	if linkedPeerStep.MatchString(quote) {
+		last := lastSentences(words, 2)
+		if len(last) == 2 && currentPeerWait.MatchString(last[0]) {
+			wait = last[0] + " " + quote
+		}
+	}
+	for _, match := range peerWaitPattern.FindAllStringSubmatch(wait, -1) {
+		name := strings.ToLower(match[1] + match[2])
+		for _, peer := range names[name] {
+			if peer != key {
+				return true
 			}
 		}
 	}
