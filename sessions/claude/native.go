@@ -132,11 +132,12 @@ func (n *Native) List(ctx context.Context, w *sessions.World) ([]sessions.Found,
 		if meta.Status != "" {
 			status, waitingFor = meta.Status, meta.WaitingFor
 		}
-		f := sessions.Found{Tool: "claude", Name: text.FirstNonEmpty(e.Name, e.ID), Named: true, Cwd: e.Cwd, Where: "bg",
+		f := sessions.Found{Tool: "claude", Cwd: e.Cwd, Where: "bg",
 			Pane: attached[e.ID], Job: e.ID, Session: e.SessionID, PID: e.PID, ProcStart: p.StartTicks,
 			Started: epoch(e.StartedAt), Model: job.model(), PRs: job.prs(),
 			Transcript: TranscriptPath(n.Env.ClaudeDir, e.SessionID, e.Cwd), Status: status, WaitingFor: waitingFor,
 			JobState: text.FirstNonEmpty(job.State, e.State), Detail: text.OneLine(job.Detail, 240)}
+		meta.setName(&f, e.Name, e.ID)
 		if meta.Status != "" {
 			f.StatusAt = epoch(meta.StatusUpdatedAt)
 		}
@@ -174,16 +175,23 @@ func (n *Native) probes(w *sessions.World) map[int]probe {
 
 // live describes an interactive session from its probe; a process without one still counts, by its pane.
 func (n *Native) live(meta probe, p *proc.Proc, where, pane, fallback, cwd string) sessions.Found {
-	f := sessions.Found{Tool: "claude", Name: text.FirstNonEmpty(meta.Name, fallback, "claude"), Cwd: text.FirstNonEmpty(meta.Cwd, cwd),
+	f := sessions.Found{Tool: "claude", Cwd: text.FirstNonEmpty(meta.Cwd, cwd),
 		Where: where, Pane: pane, PID: p.PID, ProcStart: p.StartTicks, Session: meta.SessionID, Started: epoch(meta.StartedAt),
 		LastActive: latest(epoch(meta.StatusUpdatedAt), epoch(meta.UpdatedAt)), Status: meta.Status, StatusAt: epoch(meta.StatusUpdatedAt), WaitingFor: meta.WaitingFor}
-	if meta.NameSource != "" {
-		f.Named = meta.NameSource == "user"
-	} else {
-		f.Named = meta.Name != ""
-	}
+	meta.setName(&f, "", text.FirstNonEmpty(fallback, "claude"))
 	f.Transcript = TranscriptPath(n.Env.ClaudeDir, meta.SessionID, f.Cwd)
 	return f
+}
+
+// A probe can say who named the session. Older probes and job lists give only
+// the name. A tmux title, tool name or job ID fills the label when neither has one.
+func (p probe) setName(f *sessions.Found, jobName, fallback string) {
+	name := text.FirstNonEmpty(jobName, p.Name)
+	f.Name = text.FirstNonEmpty(name, fallback)
+	if name != "" && name == p.Name {
+		f.NameSource = p.NameSource
+	}
+	f.Named = name != "" && (f.NameSource == "user" || f.NameSource == "")
 }
 
 // agents returns the background-session list, reusing the previous one while the Claude Code processes are the

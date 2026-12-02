@@ -92,6 +92,62 @@ func byKey(fs []sessions.Found) map[string]sessions.Found {
 	return out
 }
 
+func TestNativeScanKeepsTheSourceOfPeerNames(t *testing.T) {
+	m := newMachine(t)
+	n := m.native()
+	n.Agents = func(context.Context) ([]byte, error) {
+		return []byte(`[{"id":"job1","pid":700,"kind":"background","sessionId":"s7"}]`), nil
+	}
+	src := &Source{Env: m.env, Lister: n}
+	for _, tc := range []struct {
+		source, name, want string
+		named              bool
+	}{
+		{"user", "parser-ce", "parser-ce", true},
+		{"derived", "parser-ce", "parser-ce", false},
+		{"", "parser-ce", "parser-ce", false},
+		{"", "parser", "parser", true},
+		{"", "", "app", false},
+	} {
+		t.Run(tc.source+"-"+tc.name, func(t *testing.T) {
+			raw, err := json.Marshal(map[string]any{"pid": 101, "sessionId": "s1", "kind": "interactive", "name": tc.name, "nameSource": tc.source})
+			if err != nil {
+				t.Fatal(err)
+			}
+			fake.File(t, filepath.Join(m.env.ClaudeDir, "sessions", "101.json"), string(raw))
+			ss, err := src.Scan(context.Background(), m.w)
+			if err != nil {
+				t.Fatal(err)
+			}
+			observed := map[string]*sessions.Session{}
+			for _, s := range ss {
+				observed[s.Key] = s
+			}
+			if s := observed["s1"]; s == nil || s.Name != tc.want || s.Named != tc.named {
+				t.Fatalf("interactive session %+v, want name %q, named %t", s, tc.want, tc.named)
+			}
+			if s := observed["job1"]; s == nil || s.Name != "job1" || s.Named {
+				t.Fatalf("expected job ID as the unnamed session's label, got %+v", s)
+			}
+		})
+	}
+	fake.File(t, filepath.Join(m.env.ClaudeDir, "sessions", "700.json"), `{"pid":700,"kind":"bg","name":"app-fe","nameSource":"derived"}`)
+	src.Lister = m.native() // the job list supplies the assigned name "nightly checks"
+	ss, err := src.Scan(context.Background(), m.w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range ss {
+		if s.Key == "job1" {
+			if s.Name != "nightly checks" || !s.Named {
+				t.Fatalf("job's assigned name lost to a derived probe name: %q, named %t", s.Name, s.Named)
+			}
+			return
+		}
+	}
+	t.Fatal("missing background session")
+}
+
 func TestNativeDiscoveryFindsWhatClaudeCodeRecords(t *testing.T) {
 	m := newMachine(t)
 	found, err := m.native().List(context.Background(), m.w)

@@ -144,6 +144,7 @@ type Found struct {
 	Tool       string
 	Name       string
 	Named      bool
+	NameSource string // when provided by the harness, e.g. "user" or "derived"
 	Cwd        string
 	Where      string
 	Pane       string

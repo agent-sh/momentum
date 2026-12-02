@@ -241,6 +241,27 @@ func TestACodexWithoutARolloutTakesItsTurnFromTheInhibitor(t *testing.T) {
 	}
 }
 
+func TestAnExplicitCodexNameSurvivesItsTmuxWindowTitle(t *testing.T) {
+	home := t.TempDir()
+	main := newRollout(t, home, mainID).start()
+	ms := t0.UnixMilli()
+	state(t, home, [][]any{{mainID, main.path, ms / 1000, ms / 1000, "cli", "/w", "", nil, nil, nil, ms, ms, "user", "codex"}}, nil)
+	tb, err := proc.Read(fake.ProcRoot(t, fake.Proc{PID: 5, PPID: 1, Argv: []string{"codex"}, Files: []string{main.path}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := &sessions.World{Now: main.at, Procs: tb, Panes: []term.Pane{{ID: "%1", WindowName: "editor", PID: 5}}}
+	src := New(sessions.Env{CodexHome: home})
+	defer src.Close()
+	ss, err := src.Scan(context.Background(), w)
+	if err != nil || len(ss) != 1 {
+		t.Fatalf("scan returned %d sessions, error %v", len(ss), err)
+	}
+	if s := ss[0]; !s.Named || s.Name != "codex" {
+		t.Fatalf("session name %q, named %t, want explicitly named codex", s.Name, s.Named)
+	}
+}
+
 func TestAfterNewTheThreadUpdatedLastIsCurrent(t *testing.T) {
 	home := t.TempDir()
 	// thread ids are time-ordered, so the thread /new made sorts after the one it replaced

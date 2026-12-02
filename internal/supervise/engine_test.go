@@ -82,34 +82,37 @@ func run(t *testing.T, sv *Supervisor, ss ...*sessions.Session) {
 func TestPromiseWaitsForTheExactLivePeer(t *testing.T) {
 	for _, tc := range []struct {
 		name, peer, self, words string
-		wait                    bool
+		named, wait             bool
 	}{
-		{"single name", "worker", "leader", "I'll continue when worker replies.", true},
-		{"spaces", "parser fix", "leader", "I'll continue when parser fix replies.", true},
-		{"dotted", "build.worker", "leader", "Waiting for build.worker's answer.", true},
-		{"hyphens and Unicode", "Révision-équipe", "leader", "I'll continue after RÉVISION-ÉQUIPE confirms.", true},
-		{"punctuation literal", "build[1]", "leader", "I'll continue once build[1] replies.", true},
-		{"same name, different peer", "worker", "worker", "I'll continue when worker replies.", true},
-		{"self alone", "", "worker", "I'll continue when worker replies.", false},
-		{"service", "worker", "leader", "I'll continue once CI confirms.", false},
-		{"prefix only", "parser", "leader", "I'll continue when parser fix replies.", false},
-		{"historical wait and independent step", "worker", "leader", "I was waiting for worker's reply. I'll start the independent build now.", false},
-		{"past wait in the same sentence", "worker", "leader", "I was waiting for worker's reply, but I'll start the independent build now.", false},
-		{"negated wait in the same sentence", "worker", "leader", "I'm not waiting for worker's reply, so I'll start the independent build now.", false},
-		{"parallel work", "worker", "leader", "I'll start the independent build now while waiting for worker's reply.", false},
-		{"current wait and next independent action", "worker", "leader", "I'm waiting for worker's reply, but I'll start the independent build now.", false},
-		{"current wait and independent step", "worker", "leader", "Waiting for worker's reply. I'll start the independent build now.", false},
-		{"current wait and dependent next step", "worker", "leader", "Waiting for worker's reply. Then I'll resume the build.", true},
+		{"single name", "worker", "leader", "I'll continue when worker replies.", true, true},
+		{"spaces", "parser fix", "leader", "I'll continue when parser fix replies.", true, true},
+		{"dotted", "build.worker", "leader", "Waiting for build.worker's answer.", true, true},
+		{"hyphens and Unicode", "Révision-équipe", "leader", "I'll continue after RÉVISION-ÉQUIPE confirms.", true, true},
+		{"punctuation literal", "build[1]", "leader", "I'll continue once build[1] replies.", true, true},
+		{"same name, different peer", "worker", "worker", "I'll continue when worker replies.", true, true},
+		{"self alone", "", "worker", "I'll continue when worker replies.", false, false},
+		{"harness fallback", "claude", "leader", "I'll continue when claude replies.", false, false},
+		{"explicit harness name", "claude", "leader", "I'll continue when claude replies.", true, true},
+		{"tmux window title", "worker", "leader", "I'll continue when worker replies.", false, false},
+		{"service", "worker", "leader", "I'll continue once CI confirms.", true, false},
+		{"prefix only", "parser", "leader", "I'll continue when parser fix replies.", true, false},
+		{"historical wait and independent step", "worker", "leader", "I was waiting for worker's reply. I'll start the independent build now.", true, false},
+		{"past wait in the same sentence", "worker", "leader", "I was waiting for worker's reply, but I'll start the independent build now.", true, false},
+		{"negated wait in the same sentence", "worker", "leader", "I'm not waiting for worker's reply, so I'll start the independent build now.", true, false},
+		{"parallel work", "worker", "leader", "I'll start the independent build now while waiting for worker's reply.", true, false},
+		{"current wait and next independent action", "worker", "leader", "I'm waiting for worker's reply, but I'll start the independent build now.", true, false},
+		{"current wait and independent step", "worker", "leader", "Waiting for worker's reply. I'll start the independent build now.", true, false},
+		{"current wait and dependent next step", "worker", "leader", "Waiting for worker's reply. Then I'll resume the build.", true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			now := t0.Add(20 * time.Minute)
 			sv := supervisor(testStore(t), &fakeSender{}, &now)
 			sv.Live = map[string]bool{} // observe decisions without sending anything
-			leader := &sessions.Session{Key: "leader-thread", Tool: "claude", Name: tc.self, Phase: sessions.Idle,
+			leader := &sessions.Session{Key: "leader-thread", Tool: "claude", Name: tc.self, Named: true, Phase: sessions.Idle,
 				Since: t0, LastText: tc.words, Where: "tmux", Pane: "%1", Log: &sessions.Log{}}
 			all := []*sessions.Session{leader}
 			if tc.peer != "" {
-				all = append(all, &sessions.Session{Key: "other-thread", Tool: "claude", Name: tc.peer, Named: true,
+				all = append(all, &sessions.Session{Key: "other-thread", Tool: "claude", Name: tc.peer, Named: tc.named,
 					Phase: sessions.Idle, Since: t0, Log: &sessions.Log{}})
 			}
 			lines, err := sv.Run(context.Background(), all, nil)

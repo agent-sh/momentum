@@ -147,7 +147,7 @@ func (sv *Supervisor) Run(ctx context.Context, ss []*sessions.Session, starts ma
 	seen := map[string]*seenSession{}
 	peerNames := make(map[string][]string, len(ss))
 	for _, peer := range ss {
-		if name := strings.ToLower(fold(peer.Name)); name != "" {
+		if name := strings.ToLower(fold(peer.Name)); peer.Named && name != "" {
 			peerNames[name] = append(peerNames[name], peer.Key)
 		}
 	}

@@ -233,7 +233,7 @@ func (n *Native) List(ctx context.Context, w *sessions.World) ([]sessions.Found,
 		errs = append(errs, err)
 		f.Partial = err != nil // its thread is not known: it shows by its process until a lookup works
 		f.Cwd, f.Where, f.Pane = text.FirstNonEmpty(f.Cwd, pa.Pane.Path), pa.Pane.Target(), pa.Pane.ID
-		if f.Name == "codex" {
+		if !f.Named && f.Name == "codex" {
 			f.Name = text.FirstNonEmpty(pa.Pane.WindowName, f.Name)
 		}
 		out = append(out, f)
