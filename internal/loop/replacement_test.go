@@ -207,6 +207,15 @@ esac`)
 	if err != nil || got.State != Landed || got.Generation != p.Generation || len(got.Landed) == 0 || got.Landed[0] != p.Head || c.Status == store.CaseTesting {
 		t.Fatalf("human landing was not deployed for its original plan: %+v case=%s, err=%v", got, c.Status, err)
 	}
+	notes, err := w.st.Notes(w.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range notes {
+		if strings.HasPrefix(n.ID, holdNotePrefix(c.ID)) && n.Done.IsZero() {
+			t.Fatalf("deployed outgoing package still reports an unfinished hold: %s", n.Detail)
+		}
+	}
 }
 
 func TestAStagedReplacementFailsWithoutRemovingOrWithdrawingTheOutgoingPackage(t *testing.T) {
@@ -267,5 +276,69 @@ func TestClosedOrdinaryProposalLandedByContentPreventsReplacement(t *testing.T) 
 				t.Fatalf("independent landing lost its deployment: package %+v, case %s", now, c.Status)
 			}
 		})
+	}
+}
+
+func TestSameRepositoryComebackAfterEndingARequestGetsASuccessor(t *testing.T) {
+	for _, withdraw := range []bool{false, true} {
+		t.Run(map[bool]string{false: "closed by person", true: "already withdrawn"}[withdraw], func(t *testing.T) {
+			w := newLifeWorld(t)
+			for _, step := range []string{"owner prepare", "check", "propose", "a person closes the request"} {
+				if err := w.event(step); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if withdraw {
+				if err := w.event("the owner withdraws the package"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := w.event("new episode, the same repository"); err != nil {
+				t.Fatal(err)
+			}
+			old, _ := w.load()
+			for range 3 {
+				if err := w.event("pass prepare"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			next, _ := w.load()
+			if next.Generation != old.Generation+1 || next.State != Prepared || next.Branch == old.Branch {
+				t.Fatalf("ended package still owns the comeback: %+v", next)
+			}
+		})
+	}
+}
+
+func TestUnpublishedLocalCommitDoesNotHoldMovedTargetOrReadTheForge(t *testing.T) {
+	w := newLifeWorld(t)
+	if err := w.event("owner prepare"); err != nil {
+		t.Fatal(err)
+	}
+	old, _ := w.load()
+	old.Head = old.BaseCommit
+	if err := w.s.save(&old); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.event("new episode, another repository"); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.event("gh fails"); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(w.ghState, "calls")
+	before, _ := os.ReadFile(path)
+	for _, dry := range []bool{true, false} {
+		picked, step, why, err := w.r.pick(w.ctx, "failures", w.c.ID, dry)
+		if err != nil || picked.ID != w.c.ID || step != StepBuild {
+			t.Fatalf("dry %t: %s %s %s %v", dry, picked.ID, step, why, err)
+		}
+	}
+	if err := w.event("pass prepare"); err != nil {
+		t.Fatal(err)
+	}
+	after, _ := os.ReadFile(path)
+	if string(after) != string(before) {
+		t.Fatalf("local-only commit triggered forge lookup: %s", after[len(before):])
 	}
 }

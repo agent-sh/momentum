@@ -170,7 +170,7 @@ func (s *Ship) prepareBuild(ctx context.Context, c store.Case, kind, source stri
 			return p, place, refused("the case's repository changed after preparation")
 		}
 	}
-	if had && p.Kind == KindRepo && samePlace(p, kind, place) && oldEpisode(c, p) && (p.PR != "" || p.PublishedHead != "" || p.PendingHead != "") {
+	if had && !ended(p) && p.Kind == KindRepo && samePlace(p, kind, place) && oldEpisode(c, p) && p.hasPublication() {
 		p, err = s.continueRepository(ctx, c, p)
 		return p, place, err
 	}
@@ -234,7 +234,7 @@ func mayPrepare(c store.Case, old Package, had bool, kind, place string, owner b
 		return false, refused("case %s's rollback must finish before another package starts", c.ID)
 	case !samePlace(old, kind, place):
 		return true, nil
-	case oldEpisode(c, old) && (old.Kind == KindConfig || old.PR == "" && old.PublishedHead == "" && old.PendingHead == ""):
+	case oldEpisode(c, old) && (old.Kind == KindConfig || !old.hasPublication()):
 		return true, nil
 	case owner:
 		return false, refused("case %s has a package already (in %s)", c.ID, old.State)

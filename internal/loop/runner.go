@@ -920,7 +920,7 @@ func (r *Runner) candidates(ctx context.Context, family, only string, dry bool) 
 			}
 			if !dry {
 				if err := r.Ship.recoverTransition(ctx, c); err != nil {
-					why := unfinishedPrefix + "awaits reconciliation before its next package"
+					why := "the package transition is waiting to reconcile its outgoing receipt"
 					if err := r.markHold(ctx, c, why, false); err != nil {
 						return nil, "", err
 					}
@@ -950,6 +950,17 @@ func (r *Runner) candidates(ctx context.Context, family, only string, dry bool) 
 					}
 					passed = append(passed, c.ID+" held: "+hold)
 					continue
+				}
+				if moved && !dry {
+					current, err := r.Store.CaseByID(ctx, c.ID)
+					if err != nil {
+						return nil, "", err
+					}
+					if current.Status != store.CaseTesting {
+						r.liftHold(ctx, c, false)
+						passed = append(passed, c.ID+" outgoing change moved to "+string(current.Status))
+						continue
+					}
 				}
 			}
 			if p, ok, err := r.Ship.Load(c.ID); dry && err == nil && ok && p.State == Withdrawn && p.PR != "" {

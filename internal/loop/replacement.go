@@ -40,10 +40,16 @@ type outgoingRequest struct {
 	Base  string `json:"baseRefName"`
 }
 
+// Head is the local proposal commit. Only a push journal, publication receipt
+// or request URL records a possible outward action.
+func (p Package) hasPublication() bool {
+	return p.PR != "" || p.PublishedHead != "" || p.PendingHead != ""
+}
+
 // Identify a lost create by the saved candidate and package ref. On a generation-
 // specific ref a changed head is a person's work and keeps the package pending.
 func (s *Ship) outgoingRequest(ctx context.Context, p Package) (outgoingRequest, error) {
-	if p.Kind != KindRepo || p.PR == "" && p.Head == "" && p.PublishedHead == "" {
+	if p.Kind != KindRepo || !p.hasPublication() {
 		return outgoingRequest{}, nil
 	}
 	ctx = s.gitContext(shipContext(ctx, p.Case))
@@ -126,7 +132,7 @@ func (r *Runner) movedPackage(ctx context.Context, c store.Case, p Package, dry 
 		}
 	}
 	if samePlace(p, kind, place) {
-		if p.Kind == KindRepo && p.Generation != 0 && p.PR == "" && (p.Head != "" || p.PendingHead != "") && !dry {
+		if p.Kind == KindRepo && p.Generation != 0 && p.PR == "" && p.hasPublication() && !dry {
 			ctx = r.Ship.gitContext(shipContext(ctx, c.ID))
 			remote, err := r.Ship.remoteBranch(ctx, p)
 			if err != nil || remote != p.PublishedHead && (p.PendingHead == "" || remote != p.PendingHead) {
@@ -136,7 +142,7 @@ func (r *Runner) movedPackage(ctx context.Context, c store.Case, p Package, dry 
 		if !oldEpisode(c, p) {
 			return false, "", nil
 		}
-		if p.Kind == KindConfig || p.PR == "" && p.PublishedHead == "" && p.PendingHead == "" {
+		if p.Kind == KindConfig || !p.hasPublication() {
 			return true, "", nil
 		}
 		if dry {
@@ -149,7 +155,7 @@ func (r *Runner) movedPackage(ctx context.Context, c store.Case, p Package, dry 
 		return false, "", nil
 	}
 	hold := unfinishedHold(c, p, kind, place)
-	if p.Kind == KindRepo && (p.PR != "" || p.Head != "" || p.PublishedHead != "") {
+	if p.Kind == KindRepo && p.hasPublication() {
 		if dry {
 			return true, hold, nil
 		}
@@ -170,7 +176,7 @@ func (r *Runner) movedPackage(ctx context.Context, c store.Case, p Package, dry 
 				return true, hold, nil
 			}
 			p, _, err = r.Ship.Load(c.ID)
-			if err != nil || p.State == Landed {
+			if err != nil {
 				return true, hold, nil
 			}
 		}
