@@ -109,7 +109,7 @@ momentum report [--json]       what needs you, what was decided and shipped in t
                                and what momentum could not fix; --json prints one JSON object on one line
 momentum note add --kind needs|decided|shipped|problem --title T [--detail D] [--effect E]
                   [--link LABEL=URL]... [--id ID] [--source S] [--importance high|normal|low]
-momentum note done ID          resolve a needs or problem note, withdraw a decided or shipped one
+momentum note done ID [--event EVENT]    withdraw information or relay a decision about a needs or problem note
 momentum note list [--json]    every note, newest first, and whether the report shows it
 ```
 
@@ -122,7 +122,7 @@ momentum note list [--json]    every note, newest first, and whether the report 
 
 Every section is an array, sorted by importance and then newest first, of at most 20 items; `counts` counts them all. An item has an `id`, a one-line `title` of at most 120 characters, an optional `detail` and `effect` (what a shipped change measurably did), an `at` in RFC 3339, `links` and a `source`. All of it is plain text: no HTML or markdown, no control characters (escape sequences, bells) and no invisible format characters (bidi overrides).
 
-Four sections are notes: needs you (each title is the question, or what momentum could not do), decided (the detail says how to override it), shipped, and problems. A note is kept state: a schema change keeps it and `evidence rebuild` never touches it. `note add` prints the note's id; the same `--id` again replaces that note and makes it stand again. A needs or problem note stays until `note done`; a decided or shipped one shows for 12 hours.
+Four sections are notes: needs you (each title is the question, or what momentum could not do), decided (the detail says how to override it), shipped, and problems. A note is kept state: a schema change keeps it and `evidence rebuild` never touches it. `note add` prints the note's ID. A retry or same-kind update keeps a standing needs or problem note outstanding. An automatic writer resolves it when its condition ends. For a manual decision, send the complete command `momentum note done ID` in an interactive Claude Code or Codex session. The relay supplies that transcript event as `--event EVENT`. It checks the original history submission against the complete raw turn and the current note occurrence. `note list --json` shows the recorded `done_event`. Decided and shipped notes are visible for 12 hours and can be withdrawn with `note done ID`.
 
 `running` is computed live, by the scan `momentum sessions` makes: the sessions that are working, and the workflows, agents, background jobs and monitors in any session. The report resumes that scan from the checkpoints the last `momentum sessions` run saved, so with the sessions timer running it costs about what that run costs. It opens the store read-only and writes nothing; with no store, or one that is not this build's schema (the next `momentum sessions` of this build migrates it), it prints nothing and exits 3. Its scan has 3 seconds and reads the harnesses at once: a harness that fails is named on stderr and running keeps what it read, one not done by then is named and left out, and the report still prints.
 

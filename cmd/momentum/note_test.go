@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/agent-sh/momentum/internal/paths"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -13,8 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/agent-sh/momentum/internal/paths"
 	"github.com/agent-sh/momentum/internal/store"
-
 	"github.com/agent-sh/momentum/sessions"
 )
 
@@ -110,7 +109,17 @@ func recordNoteChoice(t *testing.T, id string) string {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	e := store.Event{Source: store.Transcripts, SourceKey: "synthetic decision", TS: at, Harness: "claude", Session: session, Actor: store.ActorOwner, Kind: "owner_text", Summary: command, Meta: `{"input_kind":"typed"}`}
+	wire := filepath.Join(home, ".claude", "projects", "neutral", session+".jsonl")
+	if err := os.MkdirAll(filepath.Dir(wire), 0700); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(map[string]any{"type": "user", "sessionId": session, "timestamp": at.UTC().Format(time.RFC3339Nano),
+		"promptSource": "typed", "turnOrigin": "human", "origin": map[string]string{"kind": "human"},
+		"message": map[string]string{"role": "user", "content": command}})
+	if err := os.WriteFile(wire, append(raw, '\n'), 0600); err != nil {
+		t.Fatal(err)
+	}
+	e := store.Event{Source: store.Transcripts, SourceKey: "synthetic decision", TS: at, Harness: "claude", Session: session, Actor: store.ActorOwner, Kind: "owner_text", Summary: command, Ref: wire + "@0#0", Meta: `{"input_kind":"typed"}`}
 	if _, err := st.Put(context.Background(), []store.Event{e}); err != nil {
 		t.Fatal(err)
 	}
@@ -137,12 +146,123 @@ func TestProtectedNoteCannotBeRewrittenOrResolvedFromOrdinaryWords(t *testing.T)
 		if code, _, _ := momentum("note", "done", id); code == 0 {
 			t.Fatal("unproved completion accepted")
 		}
+		if code, _, err := momentum("note", "add", "--id", id, "--kind", kind, "--title", "Do we have the record?"); code != 0 {
+			t.Fatalf("same-kind retry: %s", err)
+		}
 		if code, _, _ := momentum("note", "add", "--id", id, "--kind", "decided", "--title", "Rewritten"); code == 0 {
 			t.Fatal("the CLI replaced a standing protected note")
 		}
 		if code, _, _ := momentum("note", "done", id, "--event", "made-up"); code == 0 {
 			t.Fatal("unverified event accepted")
 		}
+	}
+}
+
+func TestNoteRelayBindsSubmissionToItsWholeNativeTurn(t *testing.T) {
+	base := time.Unix(1711000000, 0)
+	for _, tc := range []struct {
+		name, harness       string
+		raised, typed, wire int
+		modification        string
+		want                int
+	}{
+		{"logged next second", "claude", 400, 950, 1100, "", 0},
+		{"command before note", "claude", 400, 100, 700, "", 2},
+		{"history after wire", "claude", 100, 700, 600, "", 2},
+		{"queued command", "claude", 400, 950, 1100, "queue", 0},
+		{"paste record", "claude", 100, 600, 700, "paste", 2},
+		{"pasted handoff normalized summary", "claude", 100, 600, 700, "extra text", 2},
+		{"duplicate transcript decision", "claude", 100, 600, 700, "duplicate", 2},
+		{"trial event", "claude", 100, 600, 700, "trial", 2},
+		{"long note id cut in stored summary", "claude", 100, 600, 700, "long", 0},
+		{"Codex unambiguous delayed", "codex", 100, 1100, 2300, "", 0},
+		{"Codex clock straddles issuance", "codex", 400, 900, 950, "", 2},
+		{"Codex agent execution", "codex", 100, 1100, 1200, "exec", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			id := "n-fixture"
+			if tc.modification == "long" {
+				id += strings.Repeat("x", 2100)
+			}
+			command := "momentum note done " + id
+			ctx := context.Background()
+			t.Setenv("HOME", t.TempDir())
+			t.Setenv("MOMENTUM_HOME", t.TempDir())
+			st, err := store.Open(paths.DB())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			at := func(ms int) time.Time { return base.Add(time.Duration(ms) * time.Millisecond) }
+			if _, err = st.PutNote(ctx, store.Note{ID: id, Kind: store.NoteNeeds, Title: "Synthetic decision", At: at(tc.raised), Raised: at(tc.raised)}); err != nil {
+				t.Fatal(err)
+			}
+			// Ingestion can use a different home from the relay's process.
+			root := filepath.Join(t.TempDir(), "fixture-profile")
+			path := filepath.Join(root, "projects", "neutral", "fixture.jsonl")
+			session := "fixture-session"
+			text := command
+			if tc.modification == "extra text" {
+				text = "momentum note\ndone " + id
+			}
+			row := map[string]any{"type": "user", "sessionId": session, "timestamp": at(tc.wire).UTC().Format(time.RFC3339Nano), "promptSource": "typed", "origin": map[string]string{"kind": "human"}, "message": map[string]string{"role": "user", "content": text}}
+			hist := map[string]any{"sessionId": session, "display": command, "timestamp": at(tc.typed).UnixMilli(), "pastedContents": map[string]any{}}
+			kind := "typed"
+			var prefix []byte
+			if tc.modification == "queue" {
+				kind = "queued"
+				row["type"] = "attachment"
+				row["entrypoint"] = "cli"
+				row["attachment"] = map[string]any{"type": "queued_command", "prompt": text, "commandMode": "prompt", "origin": map[string]string{"kind": "human"}}
+			}
+			if tc.modification == "paste" {
+				hist["pastedContents"] = map[string]any{"1": map[string]string{"type": "text", "content": text}}
+			}
+			if tc.harness == "codex" {
+				path = filepath.Join(root, "sessions", "2026", "rollout-neutral.jsonl")
+				role := "cli"
+				if tc.modification == "exec" {
+					role = "exec"
+				}
+				header, _ := json.Marshal(map[string]any{"type": "session_meta", "payload": map[string]any{"id": session, "source": role, "originator": "codex-tui", "thread_source": "user"}})
+				prefix = append(header, '\n')
+				row = map[string]any{"type": "response_item", "timestamp": at(tc.wire).UTC().Format(time.RFC3339Nano), "payload": map[string]any{"type": "message", "role": "user", "content": []map[string]string{{"type": "input_text", "text": text}}}}
+				hist = map[string]any{"session_id": session, "text": command, "ts": at(tc.typed).Unix()}
+			}
+			if err = os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+				t.Fatal(err)
+			}
+			raw, _ := json.Marshal(row)
+			raw = append(raw, '\n')
+			wire := append(prefix, raw...)
+			if tc.modification == "duplicate" {
+				wire = append(wire, raw...)
+			}
+			if err = os.WriteFile(path, wire, 0600); err != nil {
+				t.Fatal(err)
+			}
+			raw, _ = json.Marshal(hist)
+			if err = os.WriteFile(filepath.Join(root, "history.jsonl"), append(raw, '\n'), 0600); err != nil {
+				t.Fatal(err)
+			}
+			e := store.Event{Source: store.Transcripts, SourceKey: "fixture turn", Harness: tc.harness, Session: session, Actor: store.ActorOwner, Kind: "owner_text", Summary: command, TS: at(tc.wire), Ref: fmt.Sprintf("%s@%d#0", path, len(prefix)), Meta: `{"input_kind":"` + kind + `"}`}
+			if tc.modification == "long" {
+				e.Summary = command[:2000] + "…"
+			}
+			if tc.modification == "trial" {
+				e.Experiment = "synthetic"
+			}
+			if _, err = st.Put(ctx, []store.Event{e}); err != nil {
+				t.Fatal(err)
+			}
+			if got, _, msg := momentum("note", "done", id, "--event", e.ID()); got != tc.want {
+				t.Fatalf("exit %d, want %d: %s", got, tc.want, msg)
+			}
+			n, ok, err := st.Note(ctx, id)
+			if err != nil || !ok || (n.DoneEvent == e.ID()) != (tc.want == 0) || n.Done.IsZero() != (tc.want != 0) {
+				t.Fatalf("stored decision: %+v, %v", n, err)
+			}
+		})
 	}
 }
 

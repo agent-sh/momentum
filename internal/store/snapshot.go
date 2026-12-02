@@ -66,10 +66,35 @@ func AsOf(ctx context.Context, src, dst string, since, until time.Time, omitInPl
 	  WHERE ts >= ? AND ts < ?`+where, since.UnixMilli(), until.UnixMilli()); err != nil {
 		return fmt.Errorf("copy snapshot events: %w", err)
 	}
-	ncols := `id, kind, title, detail, effect, links, source, importance, at, done`
+	proof, raised := "''", "at"
+	metaRows, err := tx.QueryContext(ctx, `SELECT name FROM pragma_table_info('notes','src') WHERE name IN ('done_event','raised')`)
+	if err != nil {
+		return fmt.Errorf("snapshot note schema: %w", err)
+	}
+	for metaRows.Next() {
+		var col string
+		if err := metaRows.Scan(&col); err != nil {
+			metaRows.Close()
+			return err
+		}
+		switch col {
+		case "done_event":
+			proof = "done_event"
+		case "raised":
+			raised = "MAX(at, raised)"
+		}
+	}
+	if err := metaRows.Err(); err != nil {
+		metaRows.Close()
+		return err
+	}
+	metaRows.Close()
+	ncols := `id, kind, title, detail, effect, links, source, importance, at, done, done_event, raised`
 	if _, err = tx.ExecContext(ctx, `INSERT INTO main.notes (`+ncols+`) SELECT id, kind, title, detail, effect, links,
-	  source, importance, at, CASE WHEN done >= ? THEN 0 ELSE done END FROM src.notes WHERE at < ?`,
-		until.UnixMilli(), until.UnixMilli()); err != nil {
+	  source, importance, at, CASE WHEN done >= ? THEN 0 ELSE done END,
+	  CASE WHEN done > 0 AND done < ? THEN `+proof+` ELSE '' END,
+	  CASE WHEN `+raised+` < ? THEN `+raised+` ELSE at END FROM src.notes WHERE at < ?`,
+		until.UnixMilli(), until.UnixMilli(), until.UnixMilli(), until.UnixMilli()); err != nil {
 		return fmt.Errorf("copy snapshot notes: %w", err)
 	}
 	return tx.Commit()

@@ -152,7 +152,7 @@ var keptColumns = []struct {
 		{"experiment", "TEXT NOT NULL DEFAULT ''"}, {"ingested", "INTEGER NOT NULL DEFAULT 0"}, {"seq", "INTEGER NOT NULL DEFAULT 0"}}},
 	{"session_stamps", [][2]string{{"tool", "TEXT NOT NULL DEFAULT ''"}, {"name", "TEXT NOT NULL DEFAULT ''"},
 		{"cwd", "TEXT NOT NULL DEFAULT ''"}, {"auto", "INTEGER NOT NULL DEFAULT 0"}, {"ask", "TEXT NOT NULL DEFAULT ''"}, {"ask_kind", "TEXT NOT NULL DEFAULT ''"}}},
-	{"notes", [][2]string{{"done_event", "TEXT NOT NULL DEFAULT ''"}}},
+	{"notes", [][2]string{{"done_event", "TEXT NOT NULL DEFAULT ''"}, {"raised", "INTEGER NOT NULL DEFAULT 0"}}},
 	{"loop_runs", loopRunColumns},
 	{"cases", [][2]string{{"episode", "INTEGER NOT NULL DEFAULT 1"}, {"guard_exposure", "INTEGER NOT NULL DEFAULT 0"}, {"guard_watched", "INTEGER NOT NULL DEFAULT 0"},
 		{"guard_recur", "REAL NOT NULL DEFAULT 0"}}},
@@ -279,6 +279,9 @@ var steps = []step{
 	{version: 4, sql: `UPDATE events SET harness = 'claude' WHERE harness = 'claude-code'`},
 	// Infer failure signals before clipping tool output. Kept events remain.
 	{version: 5, reread: true},
+	// Previous writers can close or reopen a protected note without its current decision.
+	// Keep existing notes and cursors. The age of an outstanding note does not date its last reissue.
+	{version: 6, sql: `UPDATE notes SET raised = MAX(at, CAST(unixepoch('subsec') * 1000 AS INTEGER)) WHERE done = 0 AND kind IN ('needs','problem')`},
 }
 
 // repairs run in every migration, after the steps. They put right what a build from before the events were kept

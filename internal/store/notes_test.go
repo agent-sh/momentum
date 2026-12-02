@@ -18,6 +18,59 @@ import (
 	"github.com/agent-sh/momentum/sessions/state"
 )
 
+func TestSubmittedNoteReissueAndSnapshotReceipt(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "notes.db")
+	st, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	start := time.Unix(1711000000, 0)
+	note := Note{ID: "fixture-hold", Kind: NoteProblem, Title: "Fixture hold", At: start, Raised: start, Importance: ImportanceLow}
+	if _, err = st.PutNote(ctx, note); err != nil {
+		t.Fatal(err)
+	}
+	event := Event{Source: Transcripts, SourceKey: "fixture-choice", Harness: "claude", Session: "fixture", Actor: ActorOwner, Kind: "owner_text", Summary: "momentum note done fixture-hold", TS: start.Add(time.Second), Ref: "fixture@0#0", Meta: `{"input_kind":"typed"}`}
+	if _, err = st.Put(ctx, []Event{event}); err != nil {
+		t.Fatal(err)
+	}
+	proof := NoteDecision{Event: event, Submitted: event.TS, Command: event.Summary}
+	if _, _, err = st.DoneSubmittedNote(ctx, note.ID, start.Add(2*time.Second), &proof); err != nil {
+		t.Fatal(err)
+	}
+	for _, cut := range []time.Duration{time.Second, 3 * time.Second} {
+		copy := filepath.Join(t.TempDir(), "asof.db")
+		if err = AsOf(ctx, path, copy, start.Add(-time.Second), start.Add(cut), false); err != nil {
+			t.Fatal(err)
+		}
+		snapshot, err := OpenReadOnly(copy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n, ok, err := snapshot.Note(ctx, note.ID)
+		snapshot.Close()
+		closed := cut > 2*time.Second
+		if err != nil || !ok || n.Done.IsZero() == closed || (n.DoneEvent == event.ID()) != closed {
+			t.Fatalf("at %s: %+v, %v", cut, n, err)
+		}
+	}
+	note.Importance = ImportanceNormal
+	reissued, err := st.PutNote(ctx, note)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reissued.At.Equal(start) || !reissued.Raised.After(event.TS) || !reissued.Done.IsZero() || reissued.DoneEvent != "" {
+		t.Fatalf("reissue: %+v", reissued)
+	}
+	if _, _, err = st.DoneSubmittedNote(ctx, note.ID, time.Now(), &proof); !errors.Is(err, ErrBadNote) {
+		t.Fatalf("old decision closed new occurrence: %v", err)
+	}
+	if _, closed, err := st.DoneNote(ctx, note.ID, time.Now()); err != nil || !closed {
+		t.Fatalf("originating condition could not resolve note: %v", err)
+	}
+}
+
 // someNotes stores one note of each kind, the decided one done, and returns them as a listing.
 func someNotes(t *testing.T, st *Store) string {
 	t.Helper()

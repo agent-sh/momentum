@@ -105,8 +105,22 @@ func StoreCopy(ctx context.Context, o StoreCopyOptions) (m StoreManifest, err er
 				return m, err
 			}
 		}
-		if _, err = db.ExecContext(ctx, "UPDATE notes SET done = 0 WHERE done >= ?", o.Until.UnixMilli()); err != nil {
+		var proof, raised bool
+		if err = db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('notes') WHERE name='done_event'),
+		  EXISTS(SELECT 1 FROM pragma_table_info('notes') WHERE name='raised')`).Scan(&proof, &raised); err != nil {
 			return m, err
+		}
+		reset := "UPDATE notes SET done = 0"
+		if proof {
+			reset += ", done_event = ''"
+		}
+		if _, err = db.ExecContext(ctx, reset+" WHERE done >= ?", o.Until.UnixMilli()); err != nil {
+			return m, err
+		}
+		if raised {
+			if _, err = db.ExecContext(ctx, "UPDATE notes SET raised = at WHERE raised >= ?", o.Until.UnixMilli()); err != nil {
+				return m, err
+			}
 		}
 	}
 	if _, err = db.ExecContext(ctx, "DELETE FROM notes WHERE at < ?", o.Since.UnixMilli()); err != nil {

@@ -63,6 +63,7 @@ type Note struct {
 	Source     string // who wrote it: momentum, or another tool
 	Importance int    // ImportanceHigh, ImportanceNormal or ImportanceLow
 	At         time.Time
+	Raised     time.Time // when the current decision was issued; a reopened condition can retain its original At
 	DoneEvent  string    // interactive transcript event used to resolve an owner note, when one was needed
 	Done       time.Time // when note done took it out of the report; zero while it stands
 }
@@ -140,6 +141,12 @@ func clean(n Note, now time.Time) (Note, error) {
 	if n.At.IsZero() {
 		n.At = now
 	}
+	if n.Raised.IsZero() {
+		n.Raised = now
+	}
+	if n.Raised.Before(n.At) {
+		n.Raised = n.At
+	}
 	n.Done = time.Time{}
 	return n, nil
 }
@@ -209,7 +216,11 @@ func (s *Store) PutSubmittedNote(ctx context.Context, n Note) (Note, error) {
 			return Note{}, err
 		}
 		if len(old) != 0 {
-			return Note{}, fmt.Errorf("%w: the standing %s note %q is waiting on its own resolution", ErrBadNote, old[0].Kind, n.ID)
+			if old[0].Kind != n.Kind {
+				return Note{}, fmt.Errorf("%w: the standing %s note %q is waiting on its own resolution", ErrBadNote, old[0].Kind, n.ID)
+			}
+			// A same-kind retry or detail refresh keeps the note standing and its original start time.
+			n.At = old[0].At
 		}
 	}
 	n, err = putNote(ctx, tx, n)
@@ -240,9 +251,9 @@ func (s *Store) PutNoteOnce(ctx context.Context, n Note) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	res, err := tx.ExecContext(ctx, `INSERT INTO notes (id, kind, title, detail, effect, links, source, importance, at, done)
-	  VALUES (?,?,?,?,?,?,?,?,?,0) ON CONFLICT(id) DO NOTHING`,
-		n.ID, string(n.Kind), n.Title, n.Detail, n.Effect, string(links), n.Source, n.Importance, n.At.UnixMilli())
+	res, err := tx.ExecContext(ctx, `INSERT INTO notes (id, kind, title, detail, effect, links, source, importance, at, raised, done)
+	  VALUES (?,?,?,?,?,?,?,?,?,?,0) ON CONFLICT(id) DO NOTHING`,
+		n.ID, string(n.Kind), n.Title, n.Detail, n.Effect, string(links), n.Source, n.Importance, n.At.UnixMilli(), n.Raised.UnixMilli())
 	if err != nil {
 		return false, err
 	}
@@ -275,7 +286,8 @@ func (s *Store) PutWithNote(ctx context.Context, evs []Event, n Note) (Note, err
 func (r *Run) PutNote(n Note) (Note, error) { return putNote(r.ctx, r.tx, n) }
 
 func putNote(ctx context.Context, tx querier, n Note) (Note, error) {
-	n, err := clean(n, time.Now())
+	now := time.Now()
+	n, err := clean(n, now)
 	if err != nil {
 		return Note{}, err
 	}
@@ -293,13 +305,19 @@ func putNote(ctx context.Context, tx querier, n Note) (Note, error) {
 			n.ID = id
 		}
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO notes (id, kind, title, detail, effect, links, source, importance, at, done)
-	  VALUES (?,?,?,?,?,?,?,?,?,0) ON CONFLICT(id) DO UPDATE SET kind = excluded.kind, title = excluded.title,
+	var raised int64
+	if err := tx.QueryRowContext(ctx, `INSERT INTO notes (id, kind, title, detail, effect, links, source, importance, at, raised, done)
+	  VALUES (?,?,?,?,?,?,?,?,?,?,0) ON CONFLICT(id) DO UPDATE SET kind = excluded.kind, title = excluded.title,
 	    detail = excluded.detail, effect = excluded.effect, links = excluded.links, source = excluded.source,
-	    importance = excluded.importance, at = excluded.at, done = 0, done_event = ''`,
-		n.ID, string(n.Kind), n.Title, n.Detail, n.Effect, string(links), n.Source, n.Importance, n.At.UnixMilli()); err != nil {
+	    importance = excluded.importance, at = excluded.at, done = 0, done_event = '',
+	    raised = CASE WHEN done <> 0 OR kind <> excluded.kind OR title <> excluded.title OR detail <> excluded.detail
+	      OR effect <> excluded.effect OR links <> excluded.links OR source <> excluded.source
+	      OR importance <> excluded.importance OR at <> excluded.at THEN MAX(raised, done, excluded.at, ?) ELSE MAX(raised, at) END
+	    RETURNING raised`,
+		n.ID, string(n.Kind), n.Title, n.Detail, n.Effect, string(links), n.Source, n.Importance, n.At.UnixMilli(), n.Raised.UnixMilli(), now.UnixMilli()).Scan(&raised); err != nil {
 		return Note{}, err
 	}
+	n.Raised, n.Done, n.DoneEvent = time.UnixMilli(raised), time.Time{}, ""
 	return n, nil
 }
 
@@ -313,11 +331,17 @@ func (s *Store) DoneNote(ctx context.Context, id string, at time.Time) (Note, bo
 // DoneSubmittedNote accepts an interactive owner command for a protected note.
 // The CLI verifies the raw prompt history. The transaction rechecks the event and
 // the current note so a change to either between reading and resolving cannot win.
-func (s *Store) DoneSubmittedNote(ctx context.Context, id string, at time.Time, proof *Event) (Note, bool, error) {
+type NoteDecision struct {
+	Event     Event
+	Command   string
+	Submitted time.Time // earliest instant allowed by the native history writer's precision
+}
+
+func (s *Store) DoneSubmittedNote(ctx context.Context, id string, at time.Time, proof *NoteDecision) (Note, bool, error) {
 	return s.finishNote(ctx, id, at, proof, true)
 }
 
-func (s *Store) finishNote(ctx context.Context, id string, at time.Time, proof *Event, submitted bool) (Note, bool, error) {
+func (s *Store) finishNote(ctx context.Context, id string, at time.Time, proof *NoteDecision, submitted bool) (Note, bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return Note{}, false, err
@@ -336,10 +360,14 @@ func (s *Store) finishNote(ctx context.Context, id string, at time.Time, proof *
 	}
 	if submitted && (n.Kind == NoteNeeds || n.Kind == NoteProblem) {
 		var confirmed bool
-		if proof != nil && proof.TS.After(n.At) && !proof.TS.After(at) {
+		if proof != nil && proof.Command == "momentum note done "+id && proof.Submitted.After(n.Raised) &&
+			!proof.Submitted.After(proof.Event.TS) && !proof.Event.TS.After(at) {
 			err = tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM events WHERE id=? AND source=? AND kind='owner_text'
-			  AND actor='owner' AND agent='' AND session=? AND harness=? AND ts=? AND summary=? AND json_extract(meta,'$.input_kind')='typed')`,
-				proof.ID(), Transcripts, proof.Session, proof.Harness, proof.TS.UnixMilli(), "momentum note done "+id).Scan(&confirmed)
+			  AND actor='owner' AND agent='' AND experiment='' AND heuristic=0 AND session=? AND harness IN ('claude','codex')
+			  AND harness=? AND ts=? AND summary=? AND ref=? AND meta=? AND json_valid(meta)
+			  AND json_extract(meta,'$.input_kind') IN ('typed','queued'))`,
+				proof.Event.ID(), Transcripts, proof.Event.Session, proof.Event.Harness, proof.Event.TS.UnixMilli(),
+				proof.Event.Summary, proof.Event.Ref, proof.Event.Meta).Scan(&confirmed)
 			if err != nil {
 				return Note{}, false, err
 			}
@@ -347,7 +375,7 @@ func (s *Store) finishNote(ctx context.Context, id string, at time.Time, proof *
 		if !confirmed {
 			return Note{}, false, fmt.Errorf("%w: %s requires a verified interactive decision naming this note, or its originating condition must end", ErrBadNote, id)
 		}
-		n.DoneEvent = proof.ID()
+		n.DoneEvent = proof.Event.ID()
 	}
 	n.Done = time.UnixMilli(max(1, at.UnixMilli()))
 	if _, err = tx.ExecContext(ctx, `UPDATE notes SET done=?, done_event=? WHERE id=?`, n.Done.UnixMilli(), n.DoneEvent, id); err != nil {
@@ -362,7 +390,7 @@ func (s *Store) Notes(ctx context.Context) ([]Note, error) {
 }
 
 func notes(ctx context.Context, q querier, where string, args ...any) ([]Note, error) {
-	rows, err := q.QueryContext(ctx, `SELECT id, kind, title, detail, effect, links, source, importance, at, done, done_event FROM notes `+
+	rows, err := q.QueryContext(ctx, `SELECT id, kind, title, detail, effect, links, source, importance, at, done, done_event, MAX(raised, at) FROM notes `+
 		where+` ORDER BY at DESC, id`, args...)
 	if err != nil {
 		return nil, err
@@ -372,11 +400,11 @@ func notes(ctx context.Context, q querier, where string, args ...any) ([]Note, e
 	for rows.Next() {
 		var n Note
 		var kind, links string
-		var at, done int64
-		if err := rows.Scan(&n.ID, &kind, &n.Title, &n.Detail, &n.Effect, &links, &n.Source, &n.Importance, &at, &done, &n.DoneEvent); err != nil {
+		var at, done, raised int64
+		if err := rows.Scan(&n.ID, &kind, &n.Title, &n.Detail, &n.Effect, &links, &n.Source, &n.Importance, &at, &done, &n.DoneEvent, &raised); err != nil {
 			return nil, err
 		}
-		n.Kind, n.At = NoteKind(kind), time.UnixMilli(at)
+		n.Kind, n.At, n.Raised = NoteKind(kind), time.UnixMilli(at), time.UnixMilli(raised)
 		if done != 0 {
 			n.Done = time.UnixMilli(done)
 		}

@@ -111,19 +111,16 @@ func noteDone(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 	}
 	defer st.Close()
 	now := time.Now()
-	var proof *store.Event
+	var proof *store.NoteDecision
 	if len(args) == 3 {
 		e, found, err := st.EventByID(ctx, args[2])
 		if err != nil {
 			return err
 		}
-		if found && e.Source == store.Transcripts && e.Actor == store.ActorOwner && e.Kind == "owner_text" && e.Agent == "" && e.Summary == "momentum note done "+args[0] {
-			ok, err := noteHistoryCommand(e)
+		if found {
+			proof, err = noteDecision(e, "momentum note done "+args[0])
 			if err != nil {
 				return err
-			}
-			if ok {
-				proof = &e
 			}
 		}
 		if proof == nil {
