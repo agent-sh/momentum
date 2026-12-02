@@ -149,7 +149,7 @@ func TestKimiExternalSessionImport(t *testing.T) {
 			path := filepath.Join(home, ".kimi-code", "sessions", "fixture", "ses_shared", "agents", "main", "wire.jsonl")
 			copied := kimiPrompt("marker-7f3a copied")
 			copied["agentId"] = "main"
-			writeJSONLines(t, path, copied, kimiRecord("turn.ended", map[string]any{}))
+			writeJSONLines(t, path, copied, kimiPrompt(""), kimiRecord("turn.ended", map[string]any{}))
 			st := openStore(t)
 			src := transcripts(home)
 			// Seed a cursor and an owner row with the attribution of version 1.
@@ -169,6 +169,10 @@ func TestKimiExternalSessionImport(t *testing.T) {
 			if _, _, err := st.PutFiles(context.Background(), []store.FileWrite{{Cursor: cur}}); err != nil {
 				t.Fatal(err)
 			}
+			// A wire append can advance the old cursor while its metadata is unreadable.
+			kimiState(t, path, "{")
+			appendJSONLines(t, path, kimiRecord("turn.ended", map[string]any{}))
+			ingest(t, src, st)
 			kimiState(t, path, `{"version":2,"lastPrompt":"marker-7f3a copied","custom":{"imported_from":"`+origin+`","imported_source_id":"shared"}}`)
 			ingest(t, src, st)
 			if got := ownerTexts(t, st); len(got) != 0 {
@@ -196,6 +200,115 @@ func TestKimiExternalSessionImport(t *testing.T) {
 				t.Fatalf("already corrected cursor was reread: %+v", r)
 			}
 		})
+	}
+}
+
+// The importer writes the wire before publishing state.json. A later native
+// lastPrompt cannot turn an earlier unknown launcher into an owner turn.
+func TestKimiMetadataAfterWire(t *testing.T) {
+	for _, tc := range []struct {
+		name, meta, want string
+	}{
+		{"imported", `{"lastPrompt":"copied","custom":{"imported_from":"codex"}}`, "harness harness_text"},
+		{"native", `{"lastPrompt":"continued"}`, "unknown harness_text"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			path := filepath.Join(home, ".kimi-code", "sessions", "fixture", "run", "agents", "main", "wire.jsonl")
+			writeJSONLines(t, path, kimiPrompt("marker-7f3a initial"))
+			st, src := openStore(t), transcripts(home)
+			ingest(t, src, st)
+			if got := promptActors(t, st)["marker-7f3a initial"]; got != "unknown harness_text" {
+				t.Fatalf("missing metadata: %s", got)
+			}
+			kimiState(t, path, tc.meta)
+			ingest(t, src, st)
+			if got := promptActors(t, st)["marker-7f3a initial"]; got != tc.want {
+				t.Fatalf("metadata restored: %s, want %s", got, tc.want)
+			}
+			live := kimiPrompt("marker-7f3a continued")
+			live["turnId"] = 1
+			appendJSONLines(t, path, live)
+			ingest(t, src, st)
+			if got := ownerTexts(t, st); !slices.Equal(got, []string{"marker-7f3a continued"}) {
+				t.Fatalf("owner turns after continuation: %v", got)
+			}
+		})
+	}
+}
+
+func TestKimiImportMetadataChangesBeforeReplay(t *testing.T) {
+	for _, tc := range []struct{ name, meta string }{
+		{"unreadable", "{"},
+		{"marker unavailable", `{"lastPrompt":"continued"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			path := filepath.Join(home, ".kimi-code", "sessions", "fixture", "run", "agents", "main", "wire.jsonl")
+			writeJSONLines(t, path, kimiPrompt("marker-7f3a copied"))
+			imported := `{"lastPrompt":"copied","custom":{"imported_from":"codex"}}`
+			kimiState(t, path, imported)
+			src := transcripts(home)
+			ctx := context.Background()
+			tally := &tally{failed: map[string]bool{}}
+			cursors := map[string]store.FileCursor{path: {Path: path, Offset: 1, State: []byte(`{"Rule":1}`)}}
+			jobs, _, _ := src.nativeJobs(ctx, cursors, map[string]bool{}, tally)
+			if len(jobs) != 1 || !jobs[0].native.stale {
+				t.Fatal("import was not scheduled for a full reread")
+			}
+			kimiState(t, path, tc.meta)
+			src.readNativeJob(ctx, jobs[0], tally, func(p part) bool {
+				for _, it := range p.items {
+					if it.e.Kind == evidence.KindOwnerText {
+						t.Error("copied prompt became an owner turn during replay")
+					}
+				}
+				cursors[path] = p.cur
+				return true
+			})
+			kimiState(t, path, imported)
+			jobs, _, _ = src.nativeJobs(ctx, cursors, map[string]bool{}, tally)
+			if len(jobs) != 1 || !jobs[0].native.stale {
+				t.Fatal("restoring import metadata did not retry the incomplete replay")
+			}
+		})
+	}
+}
+
+func TestKimiPartialImportReplayKeepsItsSource(t *testing.T) {
+	old := chunkBytes
+	chunkBytes = 1
+	t.Cleanup(func() { chunkBytes = old })
+	home := t.TempDir()
+	path := filepath.Join(home, ".kimi-code", "sessions", "fixture", "run", "agents", "main", "wire.jsonl")
+	writeJSONLines(t, path, kimiPrompt("marker-7f3a first"), kimiPrompt("marker-7f3a second"))
+	kimiState(t, path, `{"lastPrompt":"copied","custom":{"imported_from":"codex"}}`)
+	src := transcripts(home)
+	ctx := context.Background()
+	tally := &tally{failed: map[string]bool{}}
+	cursors := map[string]store.FileCursor{path: {Path: path, Offset: 1, State: []byte(`{"Rule":1}`)}}
+	jobs, _, _ := src.nativeJobs(ctx, cursors, map[string]bool{}, tally)
+	if len(jobs) != 1 || !jobs[0].native.stale {
+		t.Fatal("expected an import replay")
+	}
+	src.readNativeJob(ctx, jobs[0], tally, func(p part) bool {
+		cursors[path] = p.cur
+		return false // Stop after the first prompt's cursor has been saved.
+	})
+	kimiState(t, path, `{"lastPrompt":"continued"}`)
+	jobs, _, _ = src.nativeJobs(ctx, cursors, map[string]bool{}, tally)
+	if len(jobs) != 1 || jobs[0].native.stale {
+		t.Fatal("expected to resume at the partial cursor")
+	}
+	var attribution []string
+	src.readNativeJob(ctx, jobs[0], tally, func(p part) bool {
+		for _, item := range p.items {
+			attribution = append(attribution, string(item.e.Kind)+" "+item.e.Why)
+		}
+		return true
+	})
+	if !slices.Equal(attribution, []string{"harness_text imported from codex"}) {
+		t.Fatalf("remaining prompt: %v", attribution)
 	}
 }
 
