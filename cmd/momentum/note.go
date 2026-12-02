@@ -88,7 +88,7 @@ func noteAdd(ctx context.Context, args []string, stdout, stderr io.Writer) error
 		return err
 	}
 	defer st.Close()
-	n, err := st.PutNote(ctx, store.Note{ID: *id, Kind: store.NoteKind(*kind), Title: *title, Detail: *detail, Effect: *effect,
+	n, err := st.PutSubmittedNote(ctx, store.Note{ID: *id, Kind: store.NoteKind(*kind), Title: *title, Detail: *detail, Effect: *effect,
 		Links: ls, Source: *source, Importance: imp})
 	if errors.Is(err, store.ErrBadNote) {
 		return usageError{err.Error()}
@@ -102,8 +102,8 @@ func noteAdd(ctx context.Context, args []string, stdout, stderr io.Writer) error
 
 // noteDone takes a note out of the report: it resolves a needs or problem note, and withdraws a decided or shipped one.
 func noteDone(ctx context.Context, args []string, stdout, stderr io.Writer) error {
-	if len(args) != 1 || strings.HasPrefix(args[0], "-") {
-		return usageError{"note done takes one note's id"}
+	if len(args) != 1 && (len(args) != 3 || args[1] != "--event") || strings.HasPrefix(args[0], "-") {
+		return usageError{"note done takes ID [--event TRANSCRIPT_EVENT_ID]"}
 	}
 	st, err := store.Open(paths.DB())
 	if err != nil {
@@ -111,7 +111,29 @@ func noteDone(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 	}
 	defer st.Close()
 	now := time.Now()
-	n, stood, err := st.DoneNote(ctx, args[0], now)
+	var proof *store.Event
+	if len(args) == 3 {
+		e, found, err := st.EventByID(ctx, args[2])
+		if err != nil {
+			return err
+		}
+		if found && e.Source == store.Transcripts && e.Actor == store.ActorOwner && e.Kind == "owner_text" && e.Agent == "" && e.Summary == "momentum note done "+args[0] {
+			ok, err := noteHistoryCommand(e)
+			if err != nil {
+				return err
+			}
+			if ok {
+				proof = &e
+			}
+		}
+		if proof == nil {
+			return usageError{"the event does not match an exact interactive note command"}
+		}
+	}
+	n, stood, err := st.DoneSubmittedNote(ctx, args[0], now, proof)
+	if errors.Is(err, store.ErrBadNote) {
+		return usageError{err.Error()}
+	}
 	if errors.Is(err, store.ErrNoNote) {
 		return usageError{err.Error() + "; note list shows them"}
 	}
@@ -144,6 +166,7 @@ type listedNote struct {
 	Source     string       `json:"source"`
 	Importance string       `json:"importance"`
 	Done       string       `json:"done,omitempty"`
+	DoneEvent  string       `json:"done_event,omitempty"`
 	InReport   bool         `json:"in_report"` // among the items of its section the report shows (at most 20)
 }
 
@@ -180,7 +203,7 @@ func noteList(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 	enc := json.NewEncoder(stdout)
 	for _, n := range ns {
 		if *asJSON {
-			l := listedNote{ID: n.ID, Kind: string(n.Kind), Title: n.Title, Detail: n.Detail, Effect: n.Effect, At: rfc3339(n.At),
+			l := listedNote{ID: n.ID, DoneEvent: n.DoneEvent, Kind: string(n.Kind), Title: n.Title, Detail: n.Detail, Effect: n.Effect, At: rfc3339(n.At),
 				Links: n.Links, Source: n.Source, Importance: importanceName(n.Importance), InReport: shown[n.ID]}
 			if !n.Done.IsZero() {
 				l.Done = rfc3339(n.Done)

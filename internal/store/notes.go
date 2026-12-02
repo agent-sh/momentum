@@ -63,6 +63,7 @@ type Note struct {
 	Source     string // who wrote it: momentum, or another tool
 	Importance int    // ImportanceHigh, ImportanceNormal or ImportanceLow
 	At         time.Time
+	DoneEvent  string    // interactive transcript event used to resolve an owner note, when one was needed
 	Done       time.Time // when note done took it out of the report; zero while it stands
 }
 
@@ -195,6 +196,29 @@ func (s *Store) PutNote(ctx context.Context, n Note) (Note, error) {
 	return n, tx.Commit()
 }
 
+// PutSubmittedNote preserves an outstanding owner decision across untrusted CLI updates.
+func (s *Store) PutSubmittedNote(ctx context.Context, n Note) (Note, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Note{}, err
+	}
+	defer tx.Rollback()
+	if n.ID != "" {
+		old, err := notes(ctx, tx, "WHERE id = ? AND done = 0 AND kind IN ('needs','problem')", n.ID)
+		if err != nil {
+			return Note{}, err
+		}
+		if len(old) != 0 {
+			return Note{}, fmt.Errorf("%w: the standing %s note %q is waiting on its own resolution", ErrBadNote, old[0].Kind, n.ID)
+		}
+	}
+	n, err = putNote(ctx, tx, n)
+	if err != nil {
+		return Note{}, err
+	}
+	return n, tx.Commit()
+}
+
 // PutNoteOnce stores a note unless its id is stored already, done or not, and says whether it stored it. A writer that
 // records a decision and then its note, and that a stopped or failed run does again, gives the note an id of its own: the
 // note is written once however many times the writer runs, and one the owner took out of the report stays out. The id is
@@ -272,7 +296,7 @@ func putNote(ctx context.Context, tx querier, n Note) (Note, error) {
 	if _, err := tx.ExecContext(ctx, `INSERT INTO notes (id, kind, title, detail, effect, links, source, importance, at, done)
 	  VALUES (?,?,?,?,?,?,?,?,?,0) ON CONFLICT(id) DO UPDATE SET kind = excluded.kind, title = excluded.title,
 	    detail = excluded.detail, effect = excluded.effect, links = excluded.links, source = excluded.source,
-	    importance = excluded.importance, at = excluded.at, done = 0`,
+	    importance = excluded.importance, at = excluded.at, done = 0, done_event = ''`,
 		n.ID, string(n.Kind), n.Title, n.Detail, n.Effect, string(links), n.Source, n.Importance, n.At.UnixMilli()); err != nil {
 		return Note{}, err
 	}
@@ -283,27 +307,53 @@ func putNote(ctx context.Context, tx querier, n Note) (Note, error) {
 // withdrawn. It returns the note as stored, and whether it stood until now: a note done already keeps the time it
 // was done. An id no note has is ErrNoNote.
 func (s *Store) DoneNote(ctx context.Context, id string, at time.Time) (Note, bool, error) {
+	return s.finishNote(ctx, id, at, nil, false)
+}
+
+// DoneSubmittedNote accepts an interactive owner command for a protected note.
+// The CLI verifies the raw prompt history. The transaction rechecks the event and
+// the current note so a change to either between reading and resolving cannot win.
+func (s *Store) DoneSubmittedNote(ctx context.Context, id string, at time.Time, proof *Event) (Note, bool, error) {
+	return s.finishNote(ctx, id, at, proof, true)
+}
+
+func (s *Store) finishNote(ctx context.Context, id string, at time.Time, proof *Event, submitted bool) (Note, bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return Note{}, false, err
 	}
 	defer tx.Rollback()
-	res, err := tx.ExecContext(ctx, `UPDATE notes SET done = ? WHERE id = ? AND done = 0`, max(1, at.UnixMilli()), id)
-	if err != nil {
-		return Note{}, false, err
-	}
-	changed, err := res.RowsAffected()
-	if err != nil {
-		return Note{}, false, err
-	}
-	ns, err := notes(ctx, tx, `WHERE id = ?`, id)
+	ns, err := notes(ctx, tx, "WHERE id = ?", id)
 	if err != nil {
 		return Note{}, false, err
 	}
 	if len(ns) == 0 {
 		return Note{}, false, fmt.Errorf("%w: %q", ErrNoNote, id)
 	}
-	return ns[0], changed > 0, tx.Commit()
+	n := ns[0]
+	if !n.Done.IsZero() {
+		return n, false, nil
+	}
+	if submitted && (n.Kind == NoteNeeds || n.Kind == NoteProblem) {
+		var confirmed bool
+		if proof != nil && proof.TS.After(n.At) && !proof.TS.After(at) {
+			err = tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM events WHERE id=? AND source=? AND kind='owner_text'
+			  AND actor='owner' AND agent='' AND session=? AND harness=? AND ts=? AND summary=? AND json_extract(meta,'$.input_kind')='typed')`,
+				proof.ID(), Transcripts, proof.Session, proof.Harness, proof.TS.UnixMilli(), "momentum note done "+id).Scan(&confirmed)
+			if err != nil {
+				return Note{}, false, err
+			}
+		}
+		if !confirmed {
+			return Note{}, false, fmt.Errorf("%w: %s requires a verified interactive decision naming this note, or its originating condition must end", ErrBadNote, id)
+		}
+		n.DoneEvent = proof.ID()
+	}
+	n.Done = time.UnixMilli(max(1, at.UnixMilli()))
+	if _, err = tx.ExecContext(ctx, `UPDATE notes SET done=?, done_event=? WHERE id=?`, n.Done.UnixMilli(), n.DoneEvent, id); err != nil {
+		return Note{}, false, err
+	}
+	return n, true, tx.Commit()
 }
 
 // Notes returns every note, done ones too, newest first.
@@ -312,7 +362,7 @@ func (s *Store) Notes(ctx context.Context) ([]Note, error) {
 }
 
 func notes(ctx context.Context, q querier, where string, args ...any) ([]Note, error) {
-	rows, err := q.QueryContext(ctx, `SELECT id, kind, title, detail, effect, links, source, importance, at, done FROM notes `+
+	rows, err := q.QueryContext(ctx, `SELECT id, kind, title, detail, effect, links, source, importance, at, done, done_event FROM notes `+
 		where+` ORDER BY at DESC, id`, args...)
 	if err != nil {
 		return nil, err
@@ -323,7 +373,7 @@ func notes(ctx context.Context, q querier, where string, args ...any) ([]Note, e
 		var n Note
 		var kind, links string
 		var at, done int64
-		if err := rows.Scan(&n.ID, &kind, &n.Title, &n.Detail, &n.Effect, &links, &n.Source, &n.Importance, &at, &done); err != nil {
+		if err := rows.Scan(&n.ID, &kind, &n.Title, &n.Detail, &n.Effect, &links, &n.Source, &n.Importance, &at, &done, &n.DoneEvent); err != nil {
 			return nil, err
 		}
 		n.Kind, n.At = NoteKind(kind), time.UnixMilli(at)

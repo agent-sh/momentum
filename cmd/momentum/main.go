@@ -50,8 +50,8 @@ const usage = `usage:
   momentum note add --kind needs|decided|shipped|problem --title T [--detail D] [--effect E]
                     [--link LABEL=URL]... [--id ID] [--source S] [--importance high|normal|low]
                                         a note for the report; prints its id, and an id stored already is replaced
-  momentum note done ID                 take a note out of the report: resolve a needs or problem note,
-                                        withdraw a decided or shipped one
+  momentum note done ID [--event EVENT] withdraw an informational note, or relay the owner's typed
+                                        momentum note done ID from interactive prompt history
   momentum note list [--json]           every note, newest first, and whether the report shows it
   momentum request list [--since WHEN] [--json]
                                         the owner's requests across their sessions, newest first, with their

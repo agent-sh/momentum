@@ -5,6 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/agent-sh/momentum/internal/paths"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -49,7 +52,11 @@ func TestNotesAreAddedDoneAndListed(t *testing.T) {
 		t.Fatalf("the needs note: %+v", n)
 	}
 
-	if code, out, _ := momentum("note", "done", id); code != 0 || !strings.Contains(out, "done, out of the report: Rent a GPU for the eval?") {
+	if code, _, _ := momentum("note", "done", id); code != 2 {
+		t.Fatalf("unproved completion succeeded: %d", code)
+	}
+	proof := recordNoteChoice(t, id)
+	if code, out, _ := momentum("note", "done", id, "--event", proof); code != 0 || !strings.Contains(out, "done, out of the report: Rent a GPU for the eval?") {
 		t.Fatalf("done: exit %d %q", code, out)
 	}
 	if code, out, _ := momentum("note", "done", id); code != 0 || !strings.Contains(out, "done already") {
@@ -86,6 +93,56 @@ func TestNotesAreAddedDoneAndListed(t *testing.T) {
 	if code != 0 || len(listed) != 2 || shipped["in_report"] != true || shipped["done"] != nil || shipped["effect"] != "2.1 s -> 0.2 s" ||
 		needs["in_report"] != false || needs["importance"] != "high" || needs["done"] == nil || needs["kind"] != "needs" {
 		t.Fatalf("list --json: exit %d\n%s", code, out)
+	}
+}
+
+// A relay can present the exact note command written into a native interactive
+// prompt history, with its matching main-thread transcript event. Both are required.
+func recordNoteChoice(t *testing.T, id string) string {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	session := "fixture-note-session"
+	command := "momentum note done " + id
+	at := time.Now()
+	st, err := store.Open(paths.DB())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	e := store.Event{Source: store.Transcripts, SourceKey: "synthetic decision", TS: at, Harness: "claude", Session: session, Actor: store.ActorOwner, Kind: "owner_text", Summary: command, Meta: `{"input_kind":"typed"}`}
+	if _, err := st.Put(context.Background(), []store.Event{e}); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(home, ".claude")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	entry, _ := json.Marshal(map[string]any{"display": command, "sessionId": session, "timestamp": at.UnixMilli(), "pastedContents": map[string]any{}})
+	if err := os.WriteFile(filepath.Join(dir, "history.jsonl"), append(entry, '\n'), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return e.ID()
+}
+
+func TestProtectedNoteCannotBeRewrittenOrResolvedFromOrdinaryWords(t *testing.T) {
+	t.Setenv("MOMENTUM_HOME", t.TempDir())
+	t.Setenv("MOMENTUM_CONFIG", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+	for _, kind := range []string{"needs", "problem"} {
+		id := "note-" + kind
+		if code, _, err := momentum("note", "add", "--id", id, "--kind", kind, "--title", "Do we have the record?"); code != 0 {
+			t.Fatal(err)
+		}
+		if code, _, _ := momentum("note", "done", id); code == 0 {
+			t.Fatal("unproved completion accepted")
+		}
+		if code, _, _ := momentum("note", "add", "--id", id, "--kind", "decided", "--title", "Rewritten"); code == 0 {
+			t.Fatal("the CLI replaced a standing protected note")
+		}
+		if code, _, _ := momentum("note", "done", id, "--event", "made-up"); code == 0 {
+			t.Fatal("unverified event accepted")
+		}
 	}
 }
 
@@ -163,7 +220,7 @@ func TestNoteListSaysWhatTheReportShows(t *testing.T) {
 	if code, out, _ := momentum("note", "done", "dec-old"); code != 0 || !strings.Contains(out, "it was not in the report") {
 		t.Fatalf("done of a note past the window: exit %d %q", code, out)
 	}
-	if code, out, _ := momentum("note", "done", "ask-24"); code != 0 || !strings.Contains(out, "done, out of the report") {
+	if code, out, _ := momentum("note", "done", "ask-24", "--event", recordNoteChoice(t, "ask-24")); code != 0 || !strings.Contains(out, "done, out of the report") {
 		t.Fatalf("done: exit %d %q", code, out)
 	}
 }
