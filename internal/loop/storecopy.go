@@ -150,26 +150,30 @@ scrubbed:
 	if err = db.QueryRowContext(ctx, "SELECT count(*) FROM notes").Scan(&m.Notes); err != nil {
 		return m, err
 	}
-	rows, err := db.QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type='table' AND name NOT IN ('events','notes') AND name NOT LIKE 'sqlite_%'`)
+	// A plain copy carries rows, not live write triggers. In particular it drops
+	// event_seq; trimming an older master must not fire a trigger that needs it.
+	rows, err := db.QueryContext(ctx, `SELECT type, name FROM sqlite_master
+	  WHERE type = 'trigger' OR (type = 'table' AND name NOT IN ('events','notes') AND name NOT LIKE 'sqlite_%')
+	  ORDER BY CASE type WHEN 'trigger' THEN 0 ELSE 1 END`)
 	if err != nil {
 		return m, err
 	}
-	var tables []string
+	var drops []string
 	for rows.Next() {
-		var table string
-		if err = rows.Scan(&table); err != nil {
+		var kind, name string
+		if err = rows.Scan(&kind, &name); err != nil {
 			rows.Close()
 			return m, err
 		}
-		tables = append(tables, table)
+		drops = append(drops, `DROP `+kind+` "`+strings.ReplaceAll(name, `"`, `""`)+`"`)
 	}
 	err = rows.Err()
 	rows.Close()
 	if err != nil {
 		return m, err
 	}
-	for _, table := range tables {
-		if _, err = db.ExecContext(ctx, `DROP TABLE "`+strings.ReplaceAll(table, `"`, `""`)+`"`); err != nil {
+	for _, stmt := range drops {
+		if _, err = db.ExecContext(ctx, stmt); err != nil {
 			return m, err
 		}
 	}

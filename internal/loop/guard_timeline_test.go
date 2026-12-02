@@ -273,3 +273,74 @@ func TestGuardTimelineRestoredCursorAtSameEventSequence(t *testing.T) {
 		t.Fatalf("database's scan position was lost: %+v, %v", reports, err)
 	}
 }
+
+func TestGuardTimelineLateHistoricalSignalRevisesClosedFigures(t *testing.T) {
+	type figures struct {
+		incidents, exposure, watched int
+		probability                  float64
+	}
+	run := func(late bool) figures {
+		m := guarded(t, time.Hour, toolSignal.Source, nil)
+		e := toolResult("joining-bursts", m.planAt.Add(-23*aDay), "joined", true)
+		if !late {
+			put(t, m.st, []store.Event{e})
+		}
+		closed := closeGuarded(t, m)
+		if late {
+			put(t, m.st, []store.Event{e})
+			if _, err := m.passes(t, Options{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		c := m.theCase(t)
+		result := c.Measurement
+		p, _, err := m.r.Ship.Load(c.ID)
+		if err != nil || c.Reason != store.Guarded || p.Result == nil || p.Plan.Guard.Incidents != result.Before ||
+			p.Plan.Guard.Exposure != result.Exposure || p.Result.Watched != result.Watched || p.Result.Recur != result.Recur {
+			t.Fatalf("closed case and package differ: %+v, %+v, %v", result, p.Result, err)
+		}
+		if late {
+			e.TS = m.planAt.Add(-100 * aDay)
+			put(t, m.st, []store.Event{e})
+			if _, err := m.passes(t, Options{}); err != nil {
+				t.Fatal(err)
+			}
+			got := m.theCase(t).Measurement
+			if got.Before != closed.Result.Before.Hits || got.Exposure != closed.Result.Exposure || got.Recur != closed.Result.Recur {
+				t.Fatalf("moving a hit out of the history kept its old contribution: %+v, expected %+v", got, closed.Result)
+			}
+		}
+		return figures{result.Before, result.Exposure, result.Watched, result.Recur}
+	}
+	before, after := run(false), run(true)
+	if before != after || before.incidents != 3 || before.exposure != 685 {
+		t.Fatalf("same historical signal filed before close %+v and after close %+v", before, after)
+	}
+}
+
+func TestGuardTimelineContentLandingCapsFutureCommitClock(t *testing.T) {
+	ctx := t.Context()
+	s, c, f, p := proposedHand(t)
+	observed := time.Now().Truncate(time.Second)
+	future := observed.Add(8 * aDay)
+	s.Now = func() time.Time { return observed }
+	t.Setenv("GIT_AUTHOR_DATE", future.Format(time.RFC3339))
+	t.Setenv("GIT_COMMITTER_DATE", future.Format(time.RFC3339))
+	pushOther(t, f, "main", map[string]string{
+		"internal/capacity/names.go":      "package capacity\n\n// Named is the count.\nfunc Named() int { return 42 }\n",
+		"internal/capacity/names_test.go": "package capacity\n\nimport \"testing\"\n\nfunc TestNamed(t *testing.T) {\n\tif Named() != 42 {\n\t\tt.Fatal(Named())\n\t}\n}\n",
+	})
+	s.GH = script(t, t.TempDir(), "gh", `echo '{"state":"CLOSED"}'`)
+	got, err := s.reconcileHand(ctx, c.ID)
+	active, readErr := s.Store.CaseByID(ctx, c.ID)
+	if err != nil || readErr != nil || got.State != Landed || !got.ReachedAt.Equal(observed) ||
+		!got.LandedAt.Equal(observed) || !active.Deployed.Equal(observed) {
+		t.Fatalf("commit date %s, presence %s, cut %s, landing %s, deployed %s: %v/%v (%s)", future, observed,
+			got.ReachedAt, got.LandedAt, active.Deployed, err, readErr, p.PR)
+	}
+	got.CheckoutAt = observed.Add(-time.Hour)
+	start := guardEffectTime(active, &got, observed.Add(time.Hour))
+	if start.Before(observed) || start.After(observed.Add(time.Hour)) {
+		t.Fatalf("watch starts %s, outside the observed bounds", start)
+	}
+}

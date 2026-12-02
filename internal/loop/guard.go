@@ -670,6 +670,58 @@ func (r *Runner) guardRegressed(ctx context.Context, c store.Case, p *Package, p
 	return m
 }
 
+// guardCloseFigures counts the closed interval over the sources the close kept. A later
+// historical filing uses the very same count, exposure and no-rate rules as the close.
+func (r *Runner) guardCloseFigures(ctx context.Context, c store.Case, p *Package, plan Plan, times guardTimes, recorded []string) (*Guard, measure.Result, error) {
+	dropped := slices.DeleteFunc(slices.Clone(recorded), func(source string) bool { return slices.Contains(plan.Sources, source) })
+	var all []string // every recorded source, where the close dropped some
+	if len(dropped) > 0 {
+		all = recorded
+	}
+	counted, err := r.guardRecount(ctx, c, plan, times, all)
+	if err != nil {
+		return nil, measure.Result{}, err
+	}
+	g := *counted
+	plan.Guard = counted
+	// the exposure watched, its change's stretches out of effect left out: nothing holds the close for it, and the
+	// report says how thin the watch was
+	watched, err := guardWatched(ctx, r.Store, p, plan, nil, times.watch, times.end, r.Dir)
+	if err != nil {
+		return nil, measure.Result{}, err
+	}
+	res := measure.Guarded(g.Incidents, g.Exposure, 0, len(watched), plan.Units)
+	if res.Unwatched {
+		// why it watched nothing, read over every recorded source: the ones switched off or stopped before the close
+		// (countingPlan) and the ones it left out, as well as the ones it kept. Its unit used while the change was in
+		// effect, in a source left out; else used only while the change was out of effect; else not used.
+		all := plan
+		all.Sources = recorded
+		why := measure.GuardUnused
+		if len(dropped) > 0 {
+			if seen, err := guardWatched(ctx, r.Store, p, all, nil, times.watch, times.end, r.Dir); err != nil {
+				return nil, measure.Result{}, err
+			} else if len(seen) > 0 {
+				why = measure.GuardLeftOut
+			}
+		}
+		if why == measure.GuardUnused && len(p.GuardAway) > 0 {
+			if used, err := guardExposure(ctx, r.Store, all, nil, times.watch, times.end, r.Dir); err != nil {
+				return nil, measure.Result{}, err
+			} else if len(used) > 0 { // used, but only while the change was out of effect
+				why = measure.GuardAway
+			}
+		}
+		switch why {
+		case measure.GuardLeftOut:
+			res = measure.GuardedLeftOut(g.Incidents, g.Exposure, plan.Units)
+		case measure.GuardAway:
+			res = measure.GuardedAway(g.Incidents, g.Exposure, plan.Units)
+		}
+	}
+	return counted, res, nil
+}
+
 // guardCase is the measure step for a measuring case whose plan is a guard, once its change is in effect. Any event
 // its signal counts, or of the case's own evidence, from the base cut is a recurrence (guardRegressed): that
 // is counted before any wait. The watch ends 30 days (guardRetention) after its first start, on the first pass after
@@ -730,56 +782,17 @@ func (r *Runner) guardCase(ctx context.Context, c store.Case, p *Package, plan P
 		return failed(err)
 	}
 	plan = guardCounted(plan, out)
-	dropped := slices.DeleteFunc(slices.Clone(recorded), func(source string) bool { return slices.Contains(plan.Sources, source) })
-	var all []string // every recorded source, where the close dropped some
-	if len(dropped) > 0 {
-		all = recorded
-	}
-	counted, err := r.guardRecount(ctx, c, plan, times, all)
+	counted, res, err := r.guardCloseFigures(ctx, c, p, plan, times, recorded)
 	if err != nil {
 		return failed(err)
 	}
-	g, plan.Guard = *counted, counted
-	// the exposure watched, its change's stretches out of effect left out: nothing holds the close for it, and the
-	// report says how thin the watch was
-	watched, err := guardWatched(ctx, r.Store, p, plan, nil, from, end, r.Dir)
-	if err != nil {
-		return failed(err)
-	}
-	res := measure.Guarded(g.Incidents, g.Exposure, 0, len(watched), plan.Units)
-	if res.Unwatched {
-		// why it watched nothing, read over every recorded source: the ones switched off or stopped before the close
-		// (countingPlan) and the ones it left out, as well as the ones it kept. Its unit used while the change was in
-		// effect, in a source left out; else used only while the change was out of effect; else not used.
-		all := plan
-		all.Sources = recorded
-		why := measure.GuardUnused
-		if len(dropped) > 0 {
-			if seen, err := guardWatched(ctx, r.Store, p, all, nil, from, end, r.Dir); err != nil {
-				return failed(err)
-			} else if len(seen) > 0 {
-				why = measure.GuardLeftOut
-			}
-		}
-		if why == measure.GuardUnused && len(p.GuardAway) > 0 {
-			if used, err := guardExposure(ctx, r.Store, all, nil, from, end, r.Dir); err != nil {
-				return failed(err)
-			} else if len(used) > 0 { // used, but only while the change was out of effect
-				why = measure.GuardAway
-			}
-		}
-		switch why {
-		case measure.GuardLeftOut:
-			res = measure.GuardedLeftOut(g.Incidents, g.Exposure, plan.Units)
-		case measure.GuardAway:
-			res = measure.GuardedAway(g.Incidents, g.Exposure, plan.Units)
-		}
-	}
+	g = *counted
 	m.Result, m.Status = &res, "guarded"
 	if dry {
 		return m
 	}
 	p.Result, p.GuardSeq, p.Plan.Guard = &res, seq, counted
+	p.WatchSources = slices.Clone(plan.Sources)
 	if err := r.Ship.save(p); err != nil {
 		return failed(err)
 	}
@@ -799,7 +812,7 @@ func (r *Runner) guardCase(ctx context.Context, c store.Case, p *Package, plan P
 	// one: a guard is no measured improvement.
 	if err := r.noteOnce(ctx, store.Note{ID: noteID("guarded", *p), Kind: store.NoteDecided, Title: plainClip("momentum guarded: "+c.Title, store.TitleMax),
 		Detail: fmt.Sprintf("Its change (%s) was guarded, not measured: its problem did not come back in the %s after the change first took effect, %d %s of exposure. %s A problem that stopped by itself shows the same. One recurrence brings the case back.",
-			firstOf(p.PR, "a package"), days(guardRetention), len(watched), plan.Units, chance),
+			firstOf(p.PR, "a package"), days(guardRetention), res.Watched, plan.Units, chance),
 		Effect: res.Effect, Links: prLinks(p.PR)}); err != nil {
 		return failed(fmt.Errorf("the note: %w", err))
 	}
@@ -807,7 +820,7 @@ func (r *Runner) guardCase(ctx context.Context, c store.Case, p *Package, plan P
 	if sort.missing > 0 {
 		limits = strings.TrimPrefix(limits+fmt.Sprintf("; %d post-base evidence rows could not be read", sort.missing), "; ")
 	}
-	if _, err := r.Store.CloseGuarded(ctx, c.ID, g.Incidents, g.Exposure, len(watched), res.Recur, res.Effect, limits, "loop:measure"); err != nil {
+	if _, err := r.Store.CloseGuarded(ctx, c.ID, g.Incidents, g.Exposure, res.Watched, res.Recur, res.Effect, limits, "loop:measure"); err != nil {
 		return failed(err)
 	}
 	kept, err := r.Ship.keepLocked(c.ID, res)
@@ -924,7 +937,30 @@ func (r *Runner) guardBack(ctx context.Context, c store.Case, p *Package, plan P
 	back := result.recurrences
 	if len(back) == 0 {
 		chosen := p.Plan.Guard
-		why, err := r.guardAdmission(ctx, c, p, result.own)
+		recorded, err := r.recordedSources(ctx, *p.Plan)
+		if err != nil {
+			return failed(err)
+		}
+		// Current source liveness cannot change the population a completed watch
+		// counted. Legacy closes retained the proposal and its stopped-source list.
+		plan.Sources = p.WatchSources
+		if len(plan.Sources) == 0 {
+			plan.Sources = guardCounted(Plan{Sources: recorded, Signal: plan.Signal}, p.Omitted).Sources
+		}
+		times := guardTimesOf(c, p)
+		begun := chosen.Begun
+		if begun.IsZero() {
+			begun = chosen.Since
+		}
+		changed, err := r.Store.GuardSpanChanged(ctx, plan.Sources, begun, times.end, after, seq)
+		if err != nil {
+			return failed(err)
+		}
+		// Admission must use the retained sources too. The proposal's original
+		// list remains on the saved package for zero-exposure explanations.
+		closed := *p
+		closed.Plan = &plan
+		why, err := r.guardAdmission(ctx, c, &closed, result.own)
 		if err != nil {
 			return failed(err)
 		}
@@ -944,30 +980,28 @@ func (r *Runner) guardBack(ctx context.Context, c store.Case, p *Package, plan P
 			}
 			return Measured{Case: c.ID, Title: c.Title, Guarded: true, Status: "held", Why: why}, true
 		}
-		if chosen != p.Plan.Guard {
-			times := guardTimesOf(c, p)
-			g := p.Plan.Guard
-			watched, err := guardWatched(ctx, r.Store, p, *p.Plan, nil, times.watch, times.end, r.Dir)
+		recount := changed || chosen != plan.Guard || strings.HasPrefix(c.Measurement.Effect, measure.GuardManual)
+		if recount {
+			g, res, err := r.guardCloseFigures(ctx, c, p, plan, times, recorded)
 			if err != nil {
 				return failed(err)
 			}
-			res := measure.Guarded(g.Incidents, g.Exposure, 0, len(watched), p.Plan.Units)
 			if !dry {
 				if err := r.Store.ReviseGuard(ctx, c.ID, c.Episode, g.Incidents, g.Exposure, res.Watched, res.Recur, res.Effect); err != nil {
 					return failed(err)
 				}
-				p.Result = &res
+				p.Plan.Guard, p.Result = g, &res
 			}
 		}
 		if !dry && strings.HasPrefix(p.Problem, measure.GuardManual+":") {
 			r.resolve(ctx, p)
 		}
-		if !dry && (seq != p.GuardSeq || seq != c.GuardCursor || chosen != p.Plan.Guard) {
-			if err := r.Store.RememberGuardCursor(ctx, c.ID, c.Episode, seq); err != nil {
-				return failed(err)
-			}
+		if !dry && (seq != p.GuardSeq || seq != c.GuardCursor || recount) {
 			p.GuardSeq = seq
 			if err := r.Ship.save(p); err != nil {
+				return failed(err)
+			}
+			if err := r.Store.RememberGuardCursor(ctx, c.ID, c.Episode, seq); err != nil {
 				return failed(err)
 			}
 		}

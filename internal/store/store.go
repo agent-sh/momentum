@@ -156,6 +156,7 @@ var keptColumns = []struct {
 	{"loop_runs", loopRunColumns},
 	{"cases", [][2]string{{"episode", "INTEGER NOT NULL DEFAULT 1"}, {"guard_exposure", "INTEGER NOT NULL DEFAULT 0"}, {"guard_watched", "INTEGER NOT NULL DEFAULT 0"},
 		{"guard_recur", "REAL NOT NULL DEFAULT 0"}, {"guard_reached", "INTEGER NOT NULL DEFAULT 0"}, {"guard_cursor", "INTEGER NOT NULL DEFAULT -1"}}},
+	{"event_seq", [][2]string{{"guard_invalidated", "INTEGER NOT NULL DEFAULT 0"}}},
 	{"capacity_runs", [][2]string{{"blind", "INTEGER NOT NULL DEFAULT 0"}}},
 	// NULL is not recorded (a build from before them stores neither, and evidence that is no event records neither);
 	// '' is recorded as none
@@ -213,6 +214,10 @@ CREATE TRIGGER IF NOT EXISTS events_seq_insert AFTER INSERT ON events WHEN NEW.s
 BEGIN ` + bumpSeq + ` UPDATE events SET seq = (SELECT n FROM event_seq WHERE id = 1) WHERE rowid = NEW.rowid; END;
 CREATE TRIGGER IF NOT EXISTS events_seq_update AFTER UPDATE ON events WHEN NEW.seq = OLD.seq
 BEGIN ` + bumpSeq + ` UPDATE events SET seq = (SELECT n FROM event_seq WHERE id = 1) WHERE rowid = NEW.rowid; END;
+CREATE TRIGGER IF NOT EXISTS events_guard_moved AFTER UPDATE OF ts ON events WHEN NEW.ts != OLD.ts
+BEGIN ` + bumpSeq + ` UPDATE event_seq SET guard_invalidated = n WHERE id = 1; END;
+CREATE TRIGGER IF NOT EXISTS events_guard_deleted AFTER DELETE ON events
+BEGIN ` + bumpSeq + ` UPDATE event_seq SET guard_invalidated = n WHERE id = 1; END;
 CREATE TRIGGER IF NOT EXISTS case_evidence_filed AFTER INSERT ON case_evidence
 WHEN NEW.tool IS NULL AND NEW.cwd IS NULL AND substr(NEW.ref, 1, 3) = 'ev:'
 BEGIN UPDATE case_evidence SET tool = (SELECT COALESCE(tool, '') FROM events WHERE id = substr(NEW.ref, 4)),
@@ -231,7 +236,7 @@ const bumpSeq = `INSERT INTO event_seq (id, n) VALUES (1, COALESCE((SELECT MAX(s
   ON CONFLICT(id) DO UPDATE SET n = MAX(n, COALESCE((SELECT MAX(seq) FROM events), 0)) + 1;`
 
 var keptTriggerNames = []string{"events_harness_insert", "events_harness_update", "events_seq_insert", "events_seq_update",
-	"case_evidence_filed", "case_evidence_deleted"}
+	"events_guard_moved", "events_guard_deleted", "case_evidence_filed", "case_evidence_deleted"}
 
 // derivedSchema makes the derived tables that are missing.
 const derivedSchema = `
@@ -811,6 +816,28 @@ func (s *Store) Seq(ctx context.Context) (int64, error) {
 	var seq int64
 	err := s.db.QueryRowContext(ctx, `SELECT MAX(COALESCE((SELECT n FROM event_seq WHERE id = 1), 0), COALESCE((SELECT MAX(seq) FROM events), 0))`).Scan(&seq)
 	return seq, err
+}
+
+// GuardSpanChanged tests the bounded write range before recounting a closed
+// guard's history and exposure. A deletion or date rewrite can move a former
+// contributor outside the date query, so it invalidates the historical count.
+func (s *Store) GuardSpanChanged(ctx context.Context, sources []string, since, until time.Time, after, through int64) (bool, error) {
+	if after == 0 {
+		return true, nil // a restored or legacy cursor
+	}
+	if through <= after || len(sources) == 0 {
+		return false, nil
+	}
+	var changed bool
+	args := []any{after, after, through, since.UnixMilli(), until.UnixMilli()}
+	for _, source := range sources {
+		args = append(args, source)
+	}
+	q := `SELECT EXISTS(SELECT 1 FROM event_seq WHERE id = 1 AND guard_invalidated > ?)
+	  OR EXISTS(SELECT 1 FROM events INDEXED BY events_seq WHERE seq > ? AND seq <= ?
+	  AND ts >= ? AND ts < ? AND source IN (?` + strings.Repeat(",?", len(sources)-1) + `))`
+	err := s.db.QueryRowContext(ctx, q, args...).Scan(&changed)
+	return changed, err
 }
 
 // FileCursor is where a source stopped in one file of many, and what it needs to tell the same file from a

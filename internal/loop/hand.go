@@ -354,14 +354,14 @@ func (s *Ship) landHand(ctx context.Context, c store.Case, p *Package, commit st
 func (s *Ship) landHandAt(ctx context.Context, c store.Case, p *Package, commit string, at, observed time.Time) error {
 	if p.ReachedAt.IsZero() || p.LandingHead != commit {
 		p.ReachedAt, p.LandingHead = observed.Truncate(time.Millisecond), commit
-		if p.ReachedAt.Before(at) {
-			p.ReachedAt = at.Truncate(time.Millisecond)
-		}
 		if err := s.saveAuthorized(ctx, p); err != nil {
 			return err
 		}
 	}
 	reached := p.ReachedAt
+	// Proven presence bounds the landing even if a content commit or indirect
+	// merge carries a future timestamp. The case's exposure must use that bound too.
+	at = earlier(at, reached)
 	if p.Plan != nil && !p.Plan.Replay && reached.Sub(p.Plan.At) > p.Plan.Window { // a replay plan counts nothing (replayPlan)
 		plan, err := s.validPlan(ctx, c, p.Plan.Signal, p.Plan.Window, p.Plan.Installed, reached)
 		var wait *waitingPlan
