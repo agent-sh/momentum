@@ -145,6 +145,12 @@ func (sv *Supervisor) Run(ctx context.Context, ss []*sessions.Session, starts ma
 	}()
 	probe := sv.Probe
 	seen := map[string]*seenSession{}
+	peerNames := make(map[string]bool, len(ss))
+	for _, peer := range ss {
+		if peer.Name != "" {
+			peerNames[strings.ToLower(peer.Name)] = true
+		}
+	}
 	var sleep *[2]time.Time // asked once per run, and only when a session waits on a request or a run of its own
 	for _, s := range ss {
 		now := sv.now()
@@ -180,6 +186,7 @@ func (sv *Supervisor) Run(ctx context.Context, ss []*sessions.Session, starts ma
 		}
 		presence := h.presence(s, ownerAt, answered)
 		stop := StopOf(s, presence)
+		stop.WaitingForPeer = waitsForPeer(stop.Words, peerNames, s.Name)
 		stop.TurnFor, stop.Before = h.turnFor(s, marks)
 		if !stop.RequestAt.IsZero() {
 			stop.ScreenIdle = h.idleAt[stop.RequestAt.UnixMilli()]
@@ -964,7 +971,17 @@ func (h past) lifts(i int, ownerAt time.Time) bool {
 func (h past) reopened(ownerAt, turnBegan time.Time) map[string]time.Time {
 	out := map[string]time.Time{}
 	for i, c := range h.cases {
-		if h.lifts(i, ownerAt) && c.at.After(ownerAt) && turnBegan.After(c.at) && c.at.After(out[c.rule]) {
+		boundary := c.at
+		if c.reason == reasonNotDelivered {
+			for j := len(h.sends) - 1; j >= 0; j-- {
+				send := h.sends[j]
+				if send.rule == c.rule && send.stopAt.Equal(c.stopAt) && !send.at.After(c.at) && send.result[NotDelivered] {
+					boundary = send.at
+					break
+				}
+			}
+		}
+		if h.lifts(i, ownerAt) && c.at.After(ownerAt) && turnBegan.After(boundary) && c.at.After(out[c.rule]) {
 			out[c.rule] = c.at
 		}
 	}

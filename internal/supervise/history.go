@@ -676,6 +676,14 @@ func newestFirst(crons map[string]replayCron) []string {
 func timeline(id string, evs []store.Event, until time.Time) []Point {
 	var out []Point
 	tasks := map[string]replayTask{}
+	earlyDone := map[string]bool{}
+	addTask := func(id string, task replayTask) {
+		if earlyDone[id] {
+			delete(earlyDone, id)
+		} else {
+			tasks[id] = task
+		}
+	}
 	crons := map[string]replayCron{}
 	calls := map[string]replayCall{} // a ScheduleWakeup or CronCreate call's id -> what it asked for
 	var wake replayWake
@@ -784,6 +792,9 @@ func timeline(id string, evs []store.Event, until time.Time) []Point {
 		for _, tm := range hTaskID.FindAllStringSubmatch(summary, -1) {
 			t, ok := tasks[tm[1]]
 			if !ok {
+				if st != nil && terminalSt[st[1]] && len(pending) > 0 {
+					earlyDone[tm[1]] = true
+				}
 				continue
 			}
 			if t.kind != "monitor" || st != nil && terminalSt[st[1]] {
@@ -1062,18 +1073,18 @@ func timeline(id string, evs []store.Event, until time.Time) []Point {
 			}
 			if !isErr {
 				if g := hBgBash.FindStringSubmatch(s); g != nil && e.Tool == "Bash" {
-					tasks[g[1]+g[2]] = replayTask{kind: "bash"}
+					addTask(g[1]+g[2], replayTask{kind: "bash"})
 				}
 				if g := hAgent.FindStringSubmatch(s); g != nil && (e.Tool == "Agent" || e.Tool == "Task") {
-					tasks[g[1]] = replayTask{kind: "agent"}
+					addTask(g[1], replayTask{kind: "agent"})
 				}
 				if g := hWorkflow.FindStringSubmatch(s); g != nil {
-					tasks[g[1]] = replayTask{kind: "workflow"}
+					addTask(g[1], replayTask{kind: "workflow"})
 				}
 				if g := hMonitor.FindStringSubmatch(s); g != nil && e.Tool == "Monitor" {
 					n, _ := strconv.Atoi(g[2])
 					unit := map[string]time.Duration{"s": time.Second, "m": time.Minute, "h": time.Hour}[g[3]]
-					tasks[g[1]] = replayTask{kind: "monitor", until: e.TS.Add(time.Duration(n) * unit)}
+					addTask(g[1], replayTask{kind: "monitor", until: e.TS.Add(time.Duration(n) * unit)})
 				}
 				if g := hWake.FindStringSubmatch(s); g != nil && e.Tool == "ScheduleWakeup" {
 					n, _ := strconv.Atoi(g[1])
@@ -1088,6 +1099,9 @@ func timeline(id string, evs []store.Event, until time.Time) []Point {
 				}
 			}
 			lastMainUser = true
+			if len(pending) == 0 {
+				clear(earlyDone)
+			}
 		case "agent":
 			words, pending, resumed = e.Summary, map[string]bool{}, time.Time{}
 			lastMainUser = false

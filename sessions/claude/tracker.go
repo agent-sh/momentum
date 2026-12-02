@@ -108,15 +108,16 @@ type Tracker struct {
 // checkpoint of it fed the rest of the transcript ends where a full re-read ends. A rewritten transcript resets
 // it. A checkpoint saves every exported field; the log is saved apart, entry by entry.
 type track struct {
-	Tasks    map[string]*task `json:"tasks"`
-	Closed   map[string]*task `json:"closed"` // finished subagents a SendMessage can wake again
-	Calls    map[string]*call `json:"calls"`  // tool_use id -> call, until its result arrives
-	Group    []string         `json:"group"`  // tool_use ids of the latest assistant message
-	LastMain string           `json:"last_main"`
-	LastText string           `json:"last_text"`
-	ErrText  string           `json:"err_text"`
-	ErrKind  string           `json:"err_kind,omitempty"` // the API error's kind, as Claude Code names it
-	ErrAt    time.Time        `json:"err_at,omitzero"`    // when the API error came
+	Tasks     map[string]*task `json:"tasks"`
+	EarlyDone map[string]bool  `json:"early_done,omitempty"`
+	Closed    map[string]*task `json:"closed"` // finished subagents a SendMessage can wake again
+	Calls     map[string]*call `json:"calls"`  // tool_use id -> call, until its result arrives
+	Group     []string         `json:"group"`  // tool_use ids of the latest assistant message
+	LastMain  string           `json:"last_main"`
+	LastText  string           `json:"last_text"`
+	ErrText   string           `json:"err_text"`
+	ErrKind   string           `json:"err_kind,omitempty"` // the API error's kind, as Claude Code names it
+	ErrAt     time.Time        `json:"err_at,omitzero"`    // when the API error came
 	// Held is when a task's notification came after the turn ended on an API error that stops access (heldBy): it
 	// opens no turn until Claude Code sends the model its request, and then opens it as a prompt's turn.
 	Held    time.Time `json:"held,omitzero"`
@@ -872,6 +873,12 @@ func (t *Tracker) notified(s string, at time.Time) {
 		status = m[1]
 	}
 	for _, m := range reTaskID.FindAllStringSubmatch(s, -1) {
+		if terminal[status] && t.st.Tasks[m[1]] == nil && len(t.st.Calls) > 0 {
+			if t.st.EarlyDone == nil {
+				t.st.EarlyDone = map[string]bool{}
+			}
+			t.st.EarlyDone[m[1]] = true
+		}
 		if k, ok := t.st.Tasks[m[1]]; ok {
 			k.LastActive = at
 			if terminal[status] {
@@ -886,6 +893,9 @@ func (t *Tracker) result(b block, at time.Time, started *launch) {
 	st.LastMain, st.QueuedPrompt, st.Held = "user", time.Time{}, time.Time{}
 	c := st.Calls[b.ToolUseID]
 	delete(st.Calls, b.ToolUseID)
+	if len(st.Calls) == 0 {
+		defer func() { st.EarlyDone = nil }()
+	}
 	out := text.BlocksText(b.Content)
 	if c == nil {
 		return
@@ -898,7 +908,14 @@ func (t *Tracker) result(b block, at time.Time, started *launch) {
 		if kind == "agent" {
 			k.Label, k.Type = c.Label, c.Type
 		}
-		st.Tasks[id] = k
+		if st.EarlyDone[id] {
+			delete(st.EarlyDone, id)
+			if kind == "agent" {
+				st.Closed[id] = k
+			}
+		} else {
+			st.Tasks[id] = k
+		}
 		return k
 	}
 	if b.IsError && reCutCall.MatchString(out) {

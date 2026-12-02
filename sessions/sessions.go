@@ -157,12 +157,13 @@ type Found struct {
 	Model      string
 	PRs        []string
 	Transcript string
-	Status     string // the harness's own live status (busy, shell, idle, waiting); never a value a board derived
-	WaitingFor string // what the harness says the session waits on, when Status is waiting
-	JobState   string // a background job's state in its harness's own words
-	Detail     string // a background job's own detail line
-	Host       string // set for a session on another machine; sources drop those, their files are not here
-	Partial    bool   // the lister could not read all of it: its identity or its facts may be missing
+	StatusAt   time.Time // when the native harness last wrote its explicit status
+	Status     string    // the harness's own live status (busy, shell, idle, waiting); never a value a board derived
+	WaitingFor string    // what the harness says the session waits on, when Status is waiting
+	JobState   string    // a background job's state in its harness's own words
+	Detail     string    // a background job's own detail line
+	Host       string    // set for a session on another machine; sources drop those, their files are not here
+	Partial    bool      // the lister could not read all of it: its identity or its facts may be missing
 }
 
 // Key is the session's identity across scans: its job, thread or session id, else its process (pid and start

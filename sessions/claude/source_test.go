@@ -157,3 +157,17 @@ func TestARowWithoutAStartIsKeyedByTheProcesssRealStart(t *testing.T) {
 		t.Fatalf("got %v %+v", err, ss)
 	}
 }
+
+func TestNativeIdleClosesShellJobsWithoutANotification(t *testing.T) {
+	x := newScript(t).user("build it").call("bcall", "Bash", map[string]any{"command": "make", "run_in_background": true}).result("bcall", "Command running in background with ID: b41.").say("Started.")
+	f := sessions.Found{Tool: "claude", Job: "j1", Where: "bg", Transcript: x.path, Status: "idle", StatusAt: t0}
+	src := &Source{Lister: listed{f}}
+	if got := scan(t, src, x.at)["j1"]; len(got.Tasks) != 1 {
+		t.Fatalf("old status hid a running job: %+v", got)
+	}
+	f.StatusAt = x.at.Add(time.Second)
+	src.Lister = listed{f}
+	if got := scan(t, src, f.StatusAt)["j1"]; len(got.Tasks) != 0 {
+		t.Fatalf("later idle status retained a shell job: %+v", got)
+	}
+}

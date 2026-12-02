@@ -43,6 +43,7 @@ const Marker = sessions.Marker
 
 // Stop is a session at a point where it stopped, with the facts the rules read.
 type Stop struct {
+	WaitingForPeer  bool // the last words wait for a known peer session to open a turn
 	Key, Tool, Name string
 	Where           string // a tmux target, tty, bg, or a Hermes platform
 	Auto            bool   // an automated run
@@ -538,7 +539,7 @@ func OverdueText(s Stop, try int) string {
 // (report, check, wait for something) or announce a step it did not take.
 func promise(s Stop, tries Tries, p Params, _ Probe) (Decision, bool) {
 	// Hermes runs background processes the session layer does not track, so an idle Hermes may not be idle.
-	if s.Tool == "hermes" || priorProcess(s) || s.Phase != sessions.Idle || s.Working || s.Error != "" || s.Tasks > 0 || !s.WakeAt.IsZero() || s.Loop != "" {
+	if s.WaitingForPeer || s.Tool == "hermes" || priorProcess(s) || s.Phase != sessions.Idle || s.Working || s.Error != "" || s.Tasks > 0 || !s.WakeAt.IsZero() || s.Loop != "" {
 		return Decision{}, false
 	}
 	quote := Promise(s.Words)

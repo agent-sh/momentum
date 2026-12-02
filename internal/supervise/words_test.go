@@ -319,3 +319,31 @@ func TestWordsAreTheStoresSummary(t *testing.T) {
 		}
 	}
 }
+
+func TestAbbreviatedAskAndNamedSessionWait(t *testing.T) {
+	if got := Promise("If you pick No. 3, I'll build the page. The fixtures are ready."); got != "" {
+		t.Fatalf("a conditional offer became a promise: %q", got)
+	}
+	if q := Question("Which test should I use? I'll report when Dr. Smith's result is in."); q == "" {
+		t.Fatal("abbreviation dropped the question")
+	}
+	if got := Promise("a clipped beginning… ” I'll build the page. The inputs are ready."); got == "" {
+		t.Fatal("known sentence closer hid the promise")
+	}
+	known := map[string]bool{"worker": true}
+	if !waitsForPeer("I'll continue when worker replies.", known, "leader") || !waitsForPeer("Waiting for worker's answer.", known, "leader") || waitsForPeer("I'll continue once CI confirms.", known, "leader") || waitsForPeer("Waiting for worker's answer.", known, "worker") {
+		t.Fatal("peer waits must name a different known session")
+	}
+
+}
+
+func TestOwnTurnBetweenMessageAndUndeliveredCaseLiftsThatStop(t *testing.T) {
+	at := time.Unix(1700000000, 0)
+	h := past{sends: []sent{{at: at.Add(time.Second), stopAt: at, rule: RulePromise, result: map[string]bool{NotDelivered: true}}}, cases: []caseRec{{at: at.Add(3 * time.Second), stopAt: at, rule: RulePromise, reason: reasonNotDelivered}}}
+	if h.closed(RulePromise, time.Time{}, h.reopened(time.Time{}, at.Add(2*time.Second))) {
+		t.Fatal("the session's own intervening turn kept the earlier stop shut")
+	}
+	if !h.closed(RulePromise, time.Time{}, h.reopened(time.Time{}, at.Add(time.Second))) {
+		t.Fatal("the send itself reopened its stop")
+	}
+}

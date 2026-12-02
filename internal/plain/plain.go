@@ -56,8 +56,10 @@ var reSentenceEnd = regexp.MustCompile("[.!?]+[\"'”’)\\]*_`]*\\s+")
 // sentence of running text that ends in such a number ("I ran test 3. Should I go on?") joins the next the same
 // way.
 var (
-	reListNumber = regexp.MustCompile(`(^|\s)\d{1,3}$`)
-	reListItem   = regexp.MustCompile(`^\d{1,3}\.\s`)
+	reListNumber   = regexp.MustCompile(`(^|\s)\d{1,3}$`)
+	reListItem     = regexp.MustCompile(`^\d{1,3}\.\s`)
+	reTitleAbbrev  = regexp.MustCompile(`(?i)(?:^|\W)(?:Dr|Mr|Mrs|Ms|Prof|Sr|Jr)$`)
+	reNumberAbbrev = regexp.MustCompile(`(?i)(?:^|\W)No$`)
 )
 
 // SentenceEnds are the places where the sentences of a text end, each as the offset of its mark and the offset
@@ -70,6 +72,13 @@ func SentenceEnds(text string, every bool) [][2]int {
 	for _, m := range reSentenceEnd.FindAllStringIndex(text, -1) {
 		if r, _ := utf8.DecodeRuneInString(text[m[1]:]); !every && unicode.IsLower(r) {
 			continue
+		}
+		if text[m[0]] == '.' && text[m[0]+1] != '.' {
+			prior := text[max(0, m[0]-7):m[0]]
+			next, _ := utf8.DecodeRuneInString(text[m[1]:])
+			if reTitleAbbrev.MatchString(prior) && unicode.IsLetter(next) || reNumberAbbrev.MatchString(prior) && unicode.IsDigit(next) {
+				continue
+			}
 		}
 		if !every && (text[m[0]] == '.' && text[m[0]+1] != '.' && reListNumber.MatchString(text[max(0, m[0]-4):m[0]]) || reListItem.MatchString(text[m[1]:])) {
 			continue

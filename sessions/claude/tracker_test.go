@@ -107,6 +107,15 @@ func TestBackgroundCommandRunsUntilItsNotification(t *testing.T) {
 	}
 }
 
+func TestTerminalNoticeBeforeTheLaunchRecord(t *testing.T) {
+	x := newScript(t).user("build it").call("late", "Bash", map[string]any{"command": "make", "run_in_background": true}).
+		notify("b41", "completed").result("late", "Command running in background with ID: b41.").say("The build finished.")
+	s := x.facts(NewTracker(x.path), x.at)
+	if len(s.Tasks) != 0 {
+		t.Fatalf("an earlier terminal notification was lost: %s", taskIDs(s))
+	}
+}
+
 func TestAQueuedNotificationClosesItsTask(t *testing.T) {
 	x := newScript(t).
 		call("tu1", "Bash", map[string]any{"command": "sleep 99"}).

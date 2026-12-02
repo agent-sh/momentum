@@ -186,16 +186,24 @@ func Promise(words string) string {
 	if ps := pieces(tail(words)); len(ps) > 0 && reFinal.MatchString(ps[len(ps)-1]) {
 		return ""
 	}
-	ss := sentences(tail(words))
+	t := tail(words)
+	ss := sentences(t)
 	first, left := 0, 2
 	if cutInside(words) {
 		// The kept end's first sentence may lack its start. When it is one of the last two, whether the words end
 		// by asking cannot be read ("Let me know which … . I'll build it after." with the cue cut away): no promise.
 		// An end kept from the mark before its last two sentences has that mark as its first, and both whole.
 		if len(ss) < 3 {
-			return ""
+			// A closing quote or emphasis immediately followed by a space belongs
+			// to the preceding sentence. Its two following sentences are complete.
+			closers := strings.TrimLeft(t, "\"'”’)]*_`")
+			if len(ss) != 2 || len(closers) == len(t) || !strings.HasPrefix(closers, " ") {
+				return ""
+			}
+			ss = sentences(strings.TrimSpace(closers))
+		} else {
+			first = 1
 		}
-		first = 1
 	}
 	for i := len(ss) - 1; i >= first && left > 0; i-- {
 		ps := pieces(ss[i])
@@ -230,3 +238,19 @@ func Cutoff(words string) bool { return reCutoff.MatchString(words) }
 
 // CutShort reports Hermes's notice that a turn did not complete, as it writes it after a restart or a failure.
 func CutShort(words string) bool { return reCutShort.MatchString(words) }
+
+// peerWait needs a named peer on the live scan. A service waiting for CI does
+// not become a session merely because its name occurs in the agent's promise.
+var peerWaitPattern = regexp.MustCompile(`(?i)\b(?:waiting (?:for|on) ([\w/-]+)(?:['’]s (?:answer|reply|message)| to (?:answer|reply|respond))|(?:when|once|after) ([\w/-]+) (?:says|replies|answers|responds|confirms))\b`)
+
+func waitsForPeer(words string, names map[string]bool, self string) bool {
+	for _, sentence := range lastSentences(words, 2) {
+		for _, match := range peerWaitPattern.FindAllStringSubmatch(sentence, -1) {
+			name := strings.ToLower(match[1] + match[2])
+			if name != strings.ToLower(self) && names[name] {
+				return true
+			}
+		}
+	}
+	return false
+}

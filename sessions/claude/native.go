@@ -137,6 +137,9 @@ func (n *Native) List(ctx context.Context, w *sessions.World) ([]sessions.Found,
 			Started: epoch(e.StartedAt), Model: job.model(), PRs: job.prs(),
 			Transcript: TranscriptPath(n.Env.ClaudeDir, e.SessionID, e.Cwd), Status: status, WaitingFor: waitingFor,
 			JobState: text.FirstNonEmpty(job.State, e.State), Detail: text.OneLine(job.Detail, 240)}
+		if meta.Status != "" {
+			f.StatusAt = epoch(meta.StatusUpdatedAt)
+		}
 		f.LastActive = latest(epoch(job.UpdatedAt), epoch(meta.StatusUpdatedAt), mtime(filepath.Join(n.Env.ClaudeDir, "jobs", e.ID, "timeline.jsonl")))
 		out = append(out, f)
 	}
@@ -173,7 +176,7 @@ func (n *Native) probes(w *sessions.World) map[int]probe {
 func (n *Native) live(meta probe, p *proc.Proc, where, pane, fallback, cwd string) sessions.Found {
 	f := sessions.Found{Tool: "claude", Name: text.FirstNonEmpty(meta.Name, fallback, "claude"), Cwd: text.FirstNonEmpty(meta.Cwd, cwd),
 		Where: where, Pane: pane, PID: p.PID, ProcStart: p.StartTicks, Session: meta.SessionID, Started: epoch(meta.StartedAt),
-		LastActive: latest(epoch(meta.StatusUpdatedAt), epoch(meta.UpdatedAt)), Status: meta.Status, WaitingFor: meta.WaitingFor}
+		LastActive: latest(epoch(meta.StatusUpdatedAt), epoch(meta.UpdatedAt)), Status: meta.Status, StatusAt: epoch(meta.StatusUpdatedAt), WaitingFor: meta.WaitingFor}
 	if meta.NameSource != "" {
 		f.Named = meta.NameSource == "user"
 	} else {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -164,6 +165,15 @@ func (src *Source) facts(ctx context.Context, w *sessions.World, s *sessions.Ses
 	case "waiting": // a dialog only its owner can answer: a permission, a sandbox request, input
 		if s.AskKind != sessions.AskQuestion && s.AskKind != sessions.AskPlan {
 			s.Ask, s.AskKind = waiting(f.WaitingFor, s.Now)
+		}
+	case "idle":
+		// Native status distinguishes “shell” from “idle”. An idle observation
+		// newer than a launch can close a command that emitted no notification.
+		// Preserve other task kinds and launches after an older status sample.
+		if !f.StatusAt.IsZero() {
+			s.Tasks = slices.DeleteFunc(s.Tasks, func(k sessions.Task) bool {
+				return k.Kind == "bash" && !k.Started.IsZero() && f.StatusAt.After(k.Started)
+			})
 		}
 	case "shell": // its own count of running shells (commands and monitors), which outlive a process restart
 		if !hasKind(s.Tasks, "bash") && !hasKind(s.Tasks, "monitor") {
