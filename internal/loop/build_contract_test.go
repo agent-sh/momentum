@@ -1022,7 +1022,7 @@ func TestALateHandLandingThatStillWaitsAWindowLaterLands(t *testing.T) {
 	}
 	s.SourceLive = func(string) bool { return false } // the signal's reader stopped: the count waits
 	merged := time.Now().Add(-8 * 24 * time.Hour).UTC().Format(time.RFC3339)
-	s.GH = script(t, t.TempDir(), "gh", `echo '{"state":"MERGED","mergedAt":"`+merged+`","headRefOid":"`+p.Head+`","mergeCommit":{"oid":"`+p.Head+`"}}'`)
+	s.GH = script(t, t.TempDir(), "gh", `echo '{"state":"MERGED","baseRefName":"main","mergedAt":"`+merged+`","headRefOid":"`+p.Head+`","mergeCommit":{"oid":"`+p.Head+`"}}'`)
 	got, err := s.reconcileHand(ctx, c.ID)
 	if err != nil || got.State != Landed || got.Plan.Units != "" {
 		t.Fatalf("a landing whose recount still waits: %+v %v", got.Plan, err)

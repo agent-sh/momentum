@@ -375,14 +375,46 @@ func (r *Runner) measureCase(ctx context.Context, c store.Case, dry bool) Measur
 	case p.Plan.Replay && (p.Check == nil || p.Check.Replay == nil):
 		return r.replayLapsed(ctx, c, &p, m, "its plan is its check's detector replay, and the package holds no replay", dry)
 	}
-	if p.Plan.Guard != nil && c.Status == store.CaseMeasuring {
-		// a guard's recurrence counts from its watch's first start, from the plan the proposal recorded, before any
-		// wait for a source or for its change to be in effect: it needs only the signal
-		from := guardStart(c, &p)
-		if back, err := r.guardRecurrences(ctx, c, *p.Plan, from); err != nil {
+	if p.Plan.Guard != nil {
+		times := guardTimesOf(c, &p)
+		if !dry && c.GuardReached.IsZero() && !times.reached.IsZero() {
+			if err := r.Store.RememberGuardBase(ctx, c.ID, times.reached); err != nil {
+				return failed(err.Error())
+			}
+		}
+		if result, err := r.guardTimeline(ctx, c, &p, p.Plan, 0, 0); err != nil {
 			return failed(err.Error())
-		} else if len(back) > 0 {
-			return r.guardRegressed(ctx, c, &p, *p.Plan, m, back, from, now, dry)
+		} else if len(result.recurrences) > 0 {
+			if c.Status == store.CaseDeployed && p.GuardFrom.IsZero() {
+				// An already visible checkout dates exposure even on the first recurrence
+				// pass. An unreadable or absent checkout cannot hold the recurrence.
+				if seen, why, err := r.Ship.InEffect(ctx, &p); err == nil && why == "" {
+					p.GuardFrom = guardEffectTime(c, &p, seen)
+					if p.GuardFrom.Before(times.reached) {
+						p.GuardFrom = times.reached
+					}
+					if !dry {
+						if err := r.Ship.save(&p); err != nil {
+							return failed(err.Error())
+						}
+					}
+				}
+			}
+			return r.guardRegressed(ctx, c, &p, *p.Plan, m, result.recurrences, now, dry)
+		} else {
+			chosen := p.Plan.Guard
+			why, err := r.guardAdmission(ctx, c, &p, result.own)
+			if err != nil {
+				return failed(err.Error())
+			}
+			if why != "" {
+				return r.byHand(ctx, c, why, dry)
+			}
+			if chosen != p.Plan.Guard && !dry {
+				if err := r.Ship.save(&p); err != nil {
+					return failed(err.Error())
+				}
+			}
 		}
 	}
 	// a replay plan counts no signal (replayPlan): it waits only for its change to be in effect
@@ -436,6 +468,9 @@ func (r *Runner) measureCase(ctx context.Context, c store.Case, dry bool) Measur
 		// the watch starts at once, from the change's first in-effect time: no read of the moment it is seen in effect
 		// can be done yet, so its history is counted again through that start at its close (guardCase)
 		p.GuardFrom = guardEffectTime(c, &p, since)
+		if reached := guardTimesOf(c, &p).reached; p.GuardFrom.Before(reached) {
+			p.GuardFrom = reached
+		}
 	}
 	if plan.Guard != nil && c.Status == store.CaseMeasuring && !p.OutOfEffect.IsZero() {
 		// in effect again: the watch goes on from its first start, and the stretch away, from the last pass that saw the
@@ -506,10 +541,10 @@ func (r *Runner) measureCase(ctx context.Context, c store.Case, dry bool) Measur
 		}
 		if plan.Guard != nil {
 			// the watch may start before this pass (its change's file dates it): a recurrence from then is acted on now
-			if back, err := r.guardRecurrences(ctx, c, plan, p.GuardFrom); err != nil {
+			if result, err := r.guardTimeline(ctx, c, &p, &plan, 0, 0); err != nil {
 				return failed(err.Error())
-			} else if len(back) > 0 {
-				return r.guardRegressed(ctx, c, &p, plan, m, back, p.GuardFrom, now, dry)
+			} else if len(result.recurrences) > 0 {
+				return r.guardRegressed(ctx, c, &p, plan, m, result.recurrences, now, dry)
 			}
 		}
 		return m

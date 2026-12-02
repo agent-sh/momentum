@@ -18,6 +18,7 @@ import (
 
 	"github.com/agent-sh/momentum/internal/evidenceview"
 	"github.com/agent-sh/momentum/internal/loop"
+	"github.com/agent-sh/momentum/internal/measure"
 	"github.com/agent-sh/momentum/internal/paths"
 	"github.com/agent-sh/momentum/internal/plain"
 	"github.com/agent-sh/momentum/internal/store"
@@ -162,7 +163,8 @@ func caseJSON(c store.Case) listedCase {
 	if !c.Back.IsZero() {
 		l.Back = rfc3339(c.Back)
 	}
-	if m := c.Measurement; m.Window > 0 || m.Effect != "" {
+	pendingGuard := c.Status == store.CaseDeployed && !c.GuardReached.IsZero() && c.Measurement.After > 0
+	if m := c.Measurement; m.Window > 0 || m.Effect != "" || pendingGuard {
 		l.Measurement = &struct {
 			WindowHours float64 `json:"window_hours"`
 			Before      int     `json:"before"`
@@ -175,10 +177,10 @@ func caseJSON(c store.Case) listedCase {
 			NoRate      bool    `json:"no_rate,omitempty"`
 			Unwatched   bool    `json:"unwatched,omitempty"`
 			Last        bool    `json:"last,omitempty"`
-		}{WindowHours: m.Window.Hours(), Before: m.Before, After: m.After, Effect: m.Effect, Guarded: m.Guarded(), Exposure: m.Exposure, Recur: m.Recur,
+		}{WindowHours: m.Window.Hours(), Before: m.Before, After: m.After, Effect: m.Effect, Guarded: m.Guarded() || pendingGuard, Exposure: m.Exposure, Recur: m.Recur,
 			Last: evidenceview.LastMeasurement(c)}
 		if closed := c.Status == store.CaseClosed && c.Reason == store.Guarded; m.Guarded() {
-			l.Measurement.NoRate = m.Before == 0 || m.Exposure == 0 || closed && m.Watched == 0
+			l.Measurement.NoRate = m.Before == 0 || m.Exposure == 0 || closed && (m.Watched == 0 || strings.HasPrefix(m.Effect, measure.GuardManual))
 			if closed {
 				watched := m.Watched
 				l.Measurement.Watched, l.Measurement.Unwatched = &watched, m.Watched == 0

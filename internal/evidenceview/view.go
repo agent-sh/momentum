@@ -212,6 +212,9 @@ func Case(stdout io.Writer, c store.Case, evs []store.Evidence, log []store.Case
 			incidents, exposure := planGuard(c)
 			text = fmt.Sprintf("its watch starts once its change is in effect: 30 days of watching for a recurrence, after %d incidents in %d units of exposure before it, as proposed; a problem that stopped by itself shows the same",
 				incidents, exposure)
+			if !c.GuardReached.IsZero() && m.After > 0 {
+				text = fmt.Sprintf("recurred before its watch began: %d units of its problem came back after reaching the base; its rollback is held", m.After)
+			}
 		}
 		if c.Status == store.CaseMeasuring && m.After > 0 {
 			text = fmt.Sprintf("recurred: %d units of its problem came back after the change; its rollback is held; %d incidents in %d units of exposure before it",
@@ -245,6 +248,8 @@ func Case(stdout io.Writer, c store.Case, evs []store.Evidence, log []store.Case
 
 func StatusLine(c store.Case) string {
 	switch {
+	case c.Status == store.CaseDeployed && !c.GuardReached.IsZero() && c.Measurement.After > 0:
+		return "deployed (guarded: recurred, rollback held)"
 	case c.Status == store.CaseMeasuring && Guarded(c) && c.Measurement.After > 0:
 		return "measuring (guarded: recurred, rollback held)"
 	case c.Status == store.CaseMeasuring && Guarded(c):
@@ -266,6 +271,8 @@ func StatusLine(c store.Case) string {
 // happening, would have recurred in its watch, or that its history gives no rate.
 func guardChance(m store.Measurement, precision string) string {
 	switch {
+	case strings.HasPrefix(m.Effect, measure.GuardManual):
+		return measure.GuardManual
 	case m.Watched == 0:
 		return measure.GuardNotWatched(m.Effect)
 	case m.Exposure == 0: // its history held no exposure in the sources its close kept

@@ -163,7 +163,7 @@ type Package struct {
 	OutOfEffect      time.Time        `json:"out_of_effect,omitzero"`  // first run that found the measuring change absent
 	RollbackFailures int              `json:"rollback_failures,omitempty"`
 	RollbackProblem  string           `json:"rollback_problem,omitempty"` // cleaned cause of the last failed rollback
-	// GuardFrom is when a guard's change first took effect: its watch runs, and its recurrences count, from then,
+	// GuardFrom is when a guard's change first took effect: its exposure and its 30 days run from then,
 	// whatever wait or restart came after. GuardSeq is the store's write sequence (store.Seq) the watch after a
 	// guarded close has read to: each pass reads only the rows written or rewritten since. GuardAway are the
 	// stretches its change was out of effect inside the watch, as the passes saw them: its exposure watched leaves
@@ -173,6 +173,9 @@ type Package struct {
 	GuardSeq  int64          `json:"guard_seq,omitempty"`
 	GuardAway [][2]time.Time `json:"guard_away,omitempty"`
 	GuardSeen time.Time      `json:"guard_seen,omitzero"`
+	// ReachedAt is the first proved presence on the intended base, kept even
+	// while a hand landing's recount is waiting. A commit date alone cannot prove it.
+	ReachedAt time.Time `json:"reached_at,omitzero"`
 	// A configuration package's file, home-relative, the hash of the content it was built on, and the hash of the
 	// content its proposal leaves (configtarget.go).
 	Target     string `json:"target,omitempty"`
@@ -1967,10 +1970,25 @@ func (s *Ship) finishLanding(ctx context.Context, p Package) (Package, error) {
 	if p.LandedAt.IsZero() {
 		p.LandedAt = s.now()
 	}
+	if p.ReachedAt.IsZero() {
+		p.ReachedAt = p.LandedAt.Truncate(time.Millisecond)
+	}
 	// Deployment can fail or be interrupted. Keep deletion intent with the landing.
 	p.Cleanup = "proposal branch cleanup pending"
 	if err := s.saveAuthorized(ctx, &p); err != nil {
 		return p, err
+	}
+	if p.Plan != nil && p.Plan.Guard != nil {
+		c, err := s.Store.CaseByID(ctx, p.Case)
+		if err != nil {
+			return p, err
+		}
+		if err := s.judgeGuardLanding(ctx, c, &p); err != nil {
+			return p, err
+		}
+		if err := s.saveAuthorized(ctx, &p); err != nil {
+			return p, err
+		}
 	}
 	if err := s.deploymentReceipt(ctx, p); err != nil {
 		return p, err

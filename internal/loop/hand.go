@@ -230,7 +230,11 @@ func (s *Ship) reconcileHand(ctx context.Context, caseID string) (Package, error
 		if at.IsZero() {
 			at = s.now()
 		}
-		return p, s.landHand(ctx, c, &p, pr.MergeCommit.OID, at)
+		reached := at
+		if pr.Base != p.Base {
+			reached = s.now()
+		}
+		return p, s.landHandAt(ctx, c, &p, pr.MergeCommit.OID, at, reached)
 	case "CLOSED":
 		// a person who lands a rebased head by a push to the default branch and then closes the request landed it all
 		// the same: the change's files on the default branch as the proposal has them say so
@@ -240,7 +244,7 @@ func (s *Ship) reconcileHand(ctx context.Context, caseID string) (Package, error
 			if err := s.caseNoteOnce(ctx, caseID, "landed by content", fmt.Sprintf("%s was closed, and %s holds its change's files as proposed at %s", p.PR, p.Base, commit)); err != nil {
 				return p, err
 			}
-			return p, s.landHand(ctx, c, &p, commit, at)
+			return p, s.landHandAt(ctx, c, &p, commit, at, s.now())
 		}
 		p.State = Withdrawn
 		p.ClosedProposals++
@@ -344,11 +348,25 @@ func (s *Ship) caseNoteOnce(ctx context.Context, id, action, detail string) erro
 // landing. A count that waits on a reader holds the landing for the next pass; one refused leaves the change to be
 // measured by hand (a plan without units), with a case log line that says why.
 func (s *Ship) landHand(ctx context.Context, c store.Case, p *Package, commit string, at time.Time) error {
-	if p.Plan != nil && !p.Plan.Replay && at.Sub(p.Plan.At) > p.Plan.Window { // a replay plan counts nothing (replayPlan)
-		plan, err := s.validPlan(ctx, c, p.Plan.Signal, p.Plan.Window, p.Plan.Installed, at)
+	return s.landHandAt(ctx, c, p, commit, at, at)
+}
+
+func (s *Ship) landHandAt(ctx context.Context, c store.Case, p *Package, commit string, at, observed time.Time) error {
+	if p.ReachedAt.IsZero() || p.LandingHead != commit {
+		p.ReachedAt, p.LandingHead = observed.Truncate(time.Millisecond), commit
+		if p.ReachedAt.Before(at) {
+			p.ReachedAt = at.Truncate(time.Millisecond)
+		}
+		if err := s.saveAuthorized(ctx, p); err != nil {
+			return err
+		}
+	}
+	reached := p.ReachedAt
+	if p.Plan != nil && !p.Plan.Replay && reached.Sub(p.Plan.At) > p.Plan.Window { // a replay plan counts nothing (replayPlan)
+		plan, err := s.validPlan(ctx, c, p.Plan.Signal, p.Plan.Window, p.Plan.Installed, reached)
 		var wait *waitingPlan
 		switch {
-		case errors.As(err, &wait) && s.now().Sub(at) < p.Plan.Window:
+		case errors.As(err, &wait) && s.now().Sub(reached) < p.Plan.Window:
 			return &shipHold{err: fmt.Errorf("the hand landing's plan is counted again at its landing, which waits: %w", err)}
 		case errors.As(err, &wait):
 			// a window after the landing the count still waits (an incomplete run inside its span never clears, and a
@@ -367,15 +385,18 @@ func (s *Ship) landHand(ctx context.Context, c store.Case, p *Package, commit st
 		default:
 			p.Plan = &plan
 			detail := fmt.Sprintf("landed by hand more than a window after its plan: counted again at %s, %d of %d in the baseline, gate %d of %d",
-				at.UTC().Format(time.RFC3339), plan.Before, plan.BeforeBase, plan.Gate, plan.GateBase)
+				reached.UTC().Format(time.RFC3339), plan.Before, plan.BeforeBase, plan.Gate, plan.GateBase)
 			if g := plan.Guard; g != nil {
 				detail = fmt.Sprintf("landed by hand more than a window after its plan: counted again at %s as a guard, %d incidents in %d %s of exposure, a watch of %s",
-					at.UTC().Format(time.RFC3339), g.Incidents, g.Exposure, plan.Units, days(guardRetention))
+					reached.UTC().Format(time.RFC3339), g.Incidents, g.Exposure, plan.Units, days(guardRetention))
 			}
 			if err := s.caseNoteOnce(ctx, c.ID, "plan counted again", detail); err != nil {
 				return err
 			}
 		}
+	}
+	if err := s.judgeGuardLanding(ctx, c, p); err != nil {
+		return err
 	}
 	p.State, p.LandingHead, p.Landed, p.Cleanup, p.LandedAt = Landed, commit, []string{commit}, "", at
 	if err := s.saveAuthorized(ctx, p); err != nil {

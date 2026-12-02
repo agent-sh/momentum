@@ -195,6 +195,7 @@ const (
 const (
 	GuardNoIncident = "no rate to compare: the history holds no incident after its first"
 	GuardNoExposure = "no rate to compare: the history holds no exposure in the sources kept at the watch's end"
+	GuardManual     = "guard history requires measurement by hand"
 )
 
 // GuardedAway is Guarded for a watch whose unit was used only while its change was out of effect: it watched nothing,

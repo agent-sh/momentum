@@ -74,7 +74,7 @@ func (s *Ship) guardPlan(ctx context.Context, c store.Case, plan Plan, instead e
 	} else if len(unread) > 0 {
 		return g, &waitingPlan{sources: unread}
 	}
-	hits, err := recurrences(ctx, s.Store, g, since, at, s.Dir)
+	hits, err := s.runner().historySignals(ctx, g, guardTimes{count: countedAt}, since, at, evidence)
 	if err != nil {
 		return Plan{}, err
 	}
@@ -86,22 +86,12 @@ func (s *Ship) guardPlan(ctx context.Context, c store.Case, plan Plan, instead e
 	for _, e := range hits {
 		counted["ev:"+e.ID()] = true
 	}
-	// own is the signal's tool when every event of the case's evidence dated before the count (countedAt) is of it, the
-	// loop's own left out (caseEvents): its detector filed them, and no plan words them, so
-	// naming a tool in the signal takes no tool past the two incidents (guardCandidates). It is read over no span back
-	// from the count: the history is four of the build's windows, so evidence of another tool outside it would drop out
-	// under a shorter one, and a span would lose, at a later recount (a hand landing's, which runs on a later pass, as
-	// of the landing), the evidence the proposal saw. Evidence dated from the count's own time on is not read here; the
-	// watch reads the case's evidence from its own start, so a piece dated from the count's own time to the watch's start
-	// is weighed by neither (SPEC, Exposure, a known limit; #140). A case with no event of the store gets no guard (events, below). An event is of its tool by
-	// caseEvent.tool: the store's event's, or for one the store lost (a rebuild, a stale row dropped) the tool its
-	// evidence recorded at its last filing (or a merge), and none when it recorded none.
-	events, in, hit, own := 0, 0, 0, sig.Tool
+	// The proposal judges the signal's own tool over all filed history before the actual count.
+	// A late filing or merge uses the same rule at the reached-base cut on subsequent passes.
+	own := sortGuard(guardTimes{count: countedAt}, evidence, nil, sig.Tool).own
+	events, in, hit := 0, 0, 0
 	for _, e := range evidence {
 		events++
-		if own != "" && e.Evidence.At.Before(countedAt) && e.tool() != own {
-			own = ""
-		}
 		if e.Evidence.At.Before(since) || !e.Evidence.At.Before(at) {
 			continue
 		}
@@ -133,6 +123,18 @@ func (s *Ship) guardPlan(ctx context.Context, c store.Case, plan Plan, instead e
 	if len(cands) == 0 {
 		return refuse("%s", none)
 	}
+	selected, err := s.chooseGuard(ctx, g, hits, cands, since, at, anchored, why)
+	if err != nil {
+		return Plan{}, err
+	}
+	if selected == nil {
+		return refuse("its history holds no exposure to count the problem's rate by")
+	}
+	g.Guard = selected
+	return g, nil
+}
+
+func (s *Ship) chooseGuard(ctx context.Context, g Plan, hits []store.Event, cands []guardCandidate, since, at time.Time, anchored bool, why string) (*Guard, error) {
 	// of the units that hold every event, the one with the least exposure in the history: the narrowest that holds
 	// the problem (a broader unit counts hours in which the problem could not have come back, in the history and in
 	// the watch alike); on a tie, the narrower by construction (guardCandidate.holds), whose watch counts no hour the
@@ -141,21 +143,19 @@ func (s *Ship) guardPlan(ctx context.Context, c store.Case, plan Plan, instead e
 	var bestC guardCandidate
 	var bestH measure.GuardHistory
 	for _, cand := range cands {
-		g.Guard = &Guard{Instead: why, Gap: measure.GuardGap, Units: units, Unit: cand.unit, Tools: cand.tools, Server: cand.server, Cwds: cand.cwds, Begun: since, Anchored: anchored}
+		g.Guard = &Guard{Instead: why, Gap: measure.GuardGap, Units: g.Units, Unit: cand.unit, Tools: cand.tools, Server: cand.server, Cwds: cand.cwds, Begun: since, Anchored: anchored}
 		h, err := guardHistoryOf(ctx, s.Store, g, hits, since, at, s.Dir, anchored)
 		if err != nil {
-			return Plan{}, err
+			return nil, err
 		}
 		if h.Exposure > 0 && (best == nil || h.Exposure < bestH.Exposure || h.Exposure == bestH.Exposure && bestC.holds(cand)) {
 			best, bestC, bestH = g.Guard, cand, h
 		}
 	}
-	if best == nil {
-		return refuse("its history holds no exposure to count the problem's rate by")
+	if best != nil {
+		setGuard(best, bestH)
 	}
-	g.Guard = best
-	setGuard(g.Guard, bestH)
-	return g, nil
+	return best, nil
 }
 
 // setGuard records a counted history on a guard: its start, incidents and exposure.
@@ -370,15 +370,7 @@ func guardUnitText(g Guard) string {
 }
 
 // guardHistory counts a guard's history over [since, until) by its plan's signal, units, sources, narrowing and gap.
-func guardHistory(ctx context.Context, st *store.Store, plan Plan, since, until time.Time, dir string, anchored bool) (measure.GuardHistory, error) {
-	hits, err := recurrences(ctx, st, plan, since, until, dir)
-	if err != nil {
-		return measure.GuardHistory{}, err
-	}
-	return guardHistoryOf(ctx, st, plan, hits, since, until, dir, anchored)
-}
-
-// guardHistoryOf is guardHistory with the events its signal counts over the span (recurrences) read already: they do
+// guardHistoryOf counts history from the signal events already read for the span. They do
 // not depend on the guard's narrowing, so a proposal reads them once for every candidate unit.
 func guardHistoryOf(ctx context.Context, st *store.Store, plan Plan, hits []store.Event, since, until time.Time, dir string, anchored bool) (measure.GuardHistory, error) {
 	base, err := guardExposure(ctx, st, plan, hits, since, until, dir)
@@ -452,46 +444,6 @@ func guardExposure(ctx context.Context, st *store.Store, plan Plan, hits []store
 	return base, nil
 }
 
-// guardRecurrences are a guard's recurrences from its watch's start: the events its signal counts, and the events of
-// the case's own evidence dated from then (guardEvidence), the loop's own left out of both by one rule (store.InDir,
-// the counts' ExcludeCwd). They need only the signal and the case, never a read.
-func (r *Runner) guardRecurrences(ctx context.Context, c store.Case, plan Plan, from time.Time) ([]store.Event, error) {
-	back, err := recurrences(ctx, r.Store, plan, from, time.Time{}, r.Dir)
-	if err != nil {
-		return nil, err
-	}
-	return r.guardEvidence(ctx, c, from, back)
-}
-
-// guardEvidence adds to back the events of the case's own evidence dated from a watch's start (the detector may file
-// the problem by the case's signature in a form the signal does not count), but those back holds and the loop's own.
-func (r *Runner) guardEvidence(ctx context.Context, c store.Case, from time.Time, back []store.Event) ([]store.Event, error) {
-	evidence, err := r.Store.CaseEvidence(ctx, c.ID, 0)
-	if err != nil {
-		return nil, err
-	}
-	seen := map[string]bool{}
-	for _, e := range back {
-		seen[e.ID()] = true
-	}
-	for _, ev := range evidence {
-		id, ok := strings.CutPrefix(ev.Ref, "ev:")
-		if !ok || ev.At.Before(from) || seen[id] {
-			continue
-		}
-		e, found, err := r.Store.EventByID(ctx, id)
-		if err != nil {
-			return nil, err
-		}
-		if !found || e.TS.Before(from) || store.InDir(e.Cwd, r.Dir) {
-			continue
-		}
-		seen[id] = true
-		back = append(back, e)
-	}
-	return back, nil
-}
-
 // guardWatched is a guard's exposure watched over a span: its exposure, less the units in the stretches its change
 // was out of effect (Package.GuardAway), and in the one it is out of effect now, to the span's end.
 func guardWatched(ctx context.Context, st *store.Store, p *Package, plan Plan, hits []store.Event, since, until time.Time, dir string) (map[store.Unit]bool, error) {
@@ -499,17 +451,10 @@ func guardWatched(ctx context.Context, st *store.Store, p *Package, plan Plan, h
 	if err != nil {
 		return nil, err
 	}
-	stretches := p.GuardAway
-	if !p.OutOfEffect.IsZero() {
-		stretches = append(slices.Clone(stretches), [2]time.Time{guardAwayFrom(p), until})
-	}
+	times := guardTimesOf(store.Case{}, p)
 	for u := range units {
-		start := time.UnixMilli(u.Hour * 3_600_000)
-		for _, away := range stretches {
-			if start.Before(away[1]) && start.Add(time.Hour).After(away[0]) {
-				delete(units, u)
-				break
-			}
+		if !times.watchesHour(u.Hour) {
+			delete(units, u)
 		}
 	}
 	return units, nil
@@ -639,8 +584,8 @@ func guardOutText(plan Plan, out []string) string {
 	return strings.Join(says, "; ")
 }
 
-// guardRecount counts a guard's history again through its watch's start: the plan was counted at the proposal, and
-// the change may take effect much later. From the start on, an event is a recurrence, never history. It starts where
+// guardRecount counts a guard's history again through its reached-base cut: the plan was counted at the proposal, and
+// the change may take effect much later. From the base cut on, the watch decides recurrence. It starts where
 // the proposal's count did and drops the incident the source began with as that count did, so an event of that
 // incident stored since does not count as another. The caller gives the plan with the sources its close left out
 // taken out (guardCounted), and has seen each of the others read past the end, so past the start; the signal's own
@@ -648,20 +593,28 @@ func guardOutText(plan Plan, out []string) string {
 // dropped what the store read of the history), but where sources were dropped and a recount over every recorded
 // source (recorded, given only then) holds exposure: then the sources dropped held all of it, the proposal's count
 // holds theirs, so the recount's stands, and the close says its history held no exposure in the sources it kept.
-func (r *Runner) guardRecount(ctx context.Context, plan Plan, from time.Time, recorded []string) (*Guard, error) {
+func (r *Runner) guardRecount(ctx context.Context, c store.Case, plan Plan, times guardTimes, recorded []string) (*Guard, error) {
 	g := *plan.Guard
 	begun, anchored := g.Since, false
 	if !g.Begun.IsZero() {
 		begun, anchored = g.Begun, g.Anchored
 	}
-	h, err := guardHistory(ctx, r.Store, plan, begun, from, r.Dir, anchored)
+	evidence, err := caseEvents(ctx, r.Store, c.ID, r.Dir)
+	if err != nil {
+		return nil, err
+	}
+	hits, err := r.historySignals(ctx, plan, times, begun, times.cut(), evidence)
+	if err != nil {
+		return nil, err
+	}
+	h, err := guardHistoryOf(ctx, r.Store, plan, hits, begun, times.cut(), r.Dir, anchored)
 	if err != nil {
 		return nil, err
 	}
 	if h.Exposure == 0 && recorded != nil {
 		all := plan
 		all.Sources = recorded
-		if whole, err := guardHistory(ctx, r.Store, all, begun, from, r.Dir, anchored); err != nil {
+		if whole, err := guardHistoryOf(ctx, r.Store, all, hits, begun, times.cut(), r.Dir, anchored); err != nil {
 			return nil, err
 		} else if whole.Exposure == 0 {
 			return &g, nil // none in any recorded source either: what the store read of the history is gone
@@ -673,28 +626,41 @@ func (r *Runner) guardRecount(ctx context.Context, plan Plan, from time.Time, re
 	return &g, nil
 }
 
-// guardStart is where a guard's watch runs from: its change's first in-effect time, kept on the package, or the
-// case's in-effect time for a package from before it was kept.
-func guardStart(c store.Case, p *Package) time.Time {
-	if !p.GuardFrom.IsZero() {
-		return p.GuardFrom
-	}
-	return c.Deployed
-}
-
 // guardRegressed is the measure step for a measuring guard whose problem came back: the case comes back regressed,
 // and the change goes as one with no measured effect does (noEffect).
-func (r *Runner) guardRegressed(ctx context.Context, c store.Case, p *Package, plan Plan, m Measured, back []store.Event, from, now time.Time, dry bool) Measured {
+func (r *Runner) guardRegressed(ctx context.Context, c store.Case, p *Package, plan Plan, m Measured, back []store.Event, now time.Time, dry bool) Measured {
 	g := *plan.Guard
-	watched, err := guardWatched(ctx, r.Store, p, plan, back, from, now, r.Dir)
-	if err != nil {
-		m.Status, m.Why = "failed", err.Error()
-		return m
+	times := guardTimesOf(c, p)
+	var during, outside []store.Event
+	for _, e := range back {
+		if times.watches(e) {
+			during = append(during, e)
+		} else {
+			outside = append(outside, e)
+		}
 	}
-	res := measure.Guarded(g.Incidents, g.Exposure, hitUnits(back, plan.Units), len(watched), plan.Units)
+	watched := 0
+	if !times.watch.IsZero() {
+		units, err := guardWatched(ctx, r.Store, p, plan, during, times.watch, earlier(now, times.end), r.Dir)
+		if err != nil {
+			m.Status, m.Why = "failed", err.Error()
+			return m
+		}
+		watched = len(units)
+	}
+	res := measure.Guarded(g.Incidents, g.Exposure, hitUnits(back, plan.Units), watched, plan.Units)
+	if len(outside) > 0 {
+		res.Effect = fmt.Sprintf("guarded: its problem came back after reaching the base (%d %s in all, %d outside watched exposure); %d incidents in %d %s before it",
+			res.After.Hits, plan.Units, hitUnits(outside, plan.Units), g.Incidents, g.Exposure, plan.Units)
+	}
 	m.Result, m.Guarded = &res, true
-	m = r.noEffect(ctx, c, p, m, fmt.Sprintf("regressed: its problem came back during its guard's watch, first at %s (%s)",
-		earliest(back).UTC().Format(time.DateTime), res.Effect), dry)
+	first := earliest(back)
+	where := "after the change reached its base"
+	if !times.watch.IsZero() && !first.Before(times.watch) && first.Before(times.end) {
+		where = "during its guard's watch"
+	}
+	m = r.noEffect(ctx, c, p, m, fmt.Sprintf("regressed: its problem came back %s, first at %s (%s)",
+		where, first.UTC().Format(time.DateTime), res.Effect), dry)
 	if m.Status == "held" && !dry {
 		// its rollback held, the case keeps measuring: its status says it recurred
 		if err := r.Store.GuardRecurred(ctx, c.ID, res.After.Hits); err != nil {
@@ -705,7 +671,7 @@ func (r *Runner) guardRegressed(ctx context.Context, c store.Case, p *Package, p
 }
 
 // guardCase is the measure step for a measuring case whose plan is a guard, once its change is in effect. Any event
-// its signal counts, or of the case's own evidence, from the watch's first start is a recurrence (guardRegressed): that
+// its signal counts, or of the case's own evidence, from the base cut is a recurrence (guardRegressed): that
 // is counted before any wait. The watch ends 30 days (guardRetention) after its first start, on the first pass after
 // each live source of its plan has read past that, or is left out (guardBehind); then, with no recurrence, it closes
 // the case as guarded, never improved, with its history counted again and the exposure watched (its stretches out of
@@ -718,8 +684,8 @@ func (r *Runner) guardCase(ctx context.Context, c store.Case, p *Package, plan P
 		m.Status, m.Why = "failed", err.Error()
 		return m
 	}
-	from := guardStart(c, p)
-	end := from.Add(guardRetention)
+	times := guardTimesOf(c, p)
+	from, end := times.watch, times.end
 	m.Due = end
 	// the write sequence before any count: a row written after it is read by the next pass, after the close too
 	seq, err := r.Store.Seq(ctx)
@@ -728,11 +694,18 @@ func (r *Runner) guardCase(ctx context.Context, c store.Case, p *Package, plan P
 	}
 	// no date bounds it: an event stored by now and dated past the pass's clock is one too, and the next pass reads
 	// what is stored after the sequence
-	if back, err := r.guardRecurrences(ctx, c, plan, from); err != nil {
+	sort, err := r.guardTimeline(ctx, c, p, &plan, 0, seq)
+	if err != nil {
 		return failed(err)
-	} else if len(back) > 0 {
-		return r.guardRegressed(ctx, c, p, plan, m, back, from, now, dry)
+	} else if len(sort.recurrences) > 0 {
+		return r.guardRegressed(ctx, c, p, plan, m, sort.recurrences, now, dry)
 	}
+	if why, err := r.guardAdmission(ctx, c, p, sort.own); err != nil {
+		return failed(err)
+	} else if why != "" {
+		return r.byHand(ctx, c, why, dry)
+	}
+	plan.Guard = p.Plan.Guard
 	if now.Before(end) {
 		m.Status, m.Why = "waiting", fmt.Sprintf("guarded: watching for a recurrence until %s", end.UTC().Format(time.DateTime))
 		return m
@@ -751,7 +724,7 @@ func (r *Runner) guardCase(ctx context.Context, c store.Case, p *Package, plan P
 		return m
 	}
 	// every source it keeps has read past the watch's end, and so past its start (the signal's own perhaps only in
-	// part): its history is counted through the start, and its exposure watched, over those sources alone
+	// part): its history is counted through the base cut, and its exposure watched, over those sources alone
 	recorded, err := r.recordedSources(ctx, *p.Plan)
 	if err != nil {
 		return failed(err)
@@ -762,7 +735,7 @@ func (r *Runner) guardCase(ctx context.Context, c store.Case, p *Package, plan P
 	if len(dropped) > 0 {
 		all = recorded
 	}
-	counted, err := r.guardRecount(ctx, plan, from, all)
+	counted, err := r.guardRecount(ctx, c, plan, times, all)
 	if err != nil {
 		return failed(err)
 	}
@@ -810,6 +783,9 @@ func (r *Runner) guardCase(ctx context.Context, c store.Case, p *Package, plan P
 	if err := r.Ship.save(p); err != nil {
 		return failed(err)
 	}
+	if err := r.Store.RememberGuardCursor(ctx, c.ID, c.Episode, seq); err != nil {
+		return failed(err)
+	}
 	chance := "The history holds no incident after its first, so there is no rate to compare."
 	switch {
 	case res.Unwatched:
@@ -827,7 +803,11 @@ func (r *Runner) guardCase(ctx context.Context, c store.Case, p *Package, plan P
 		Effect: res.Effect, Links: prLinks(p.PR)}); err != nil {
 		return failed(fmt.Errorf("the note: %w", err))
 	}
-	if _, err := r.Store.CloseGuarded(ctx, c.ID, g.Incidents, g.Exposure, len(watched), res.Recur, res.Effect, guardOutText(plan, out), "loop:measure"); err != nil {
+	limits := guardOutText(plan, out)
+	if sort.missing > 0 {
+		limits = strings.TrimPrefix(limits+fmt.Sprintf("; %d post-base evidence rows could not be read", sort.missing), "; ")
+	}
+	if _, err := r.Store.CloseGuarded(ctx, c.ID, g.Incidents, g.Exposure, len(watched), res.Recur, res.Effect, limits, "loop:measure"); err != nil {
 		return failed(err)
 	}
 	kept, err := r.Ship.keepLocked(c.ID, res)
@@ -843,8 +823,8 @@ const guardLostTitle = "momentum cannot watch a guarded case's signal: "
 
 // guardLost is the watch of a case closed as guarded whose package is gone, or holds no plan or guard (a build from
 // before guards saved it, and wrote its plan back without one): with no plan its signal cannot be read, so the case's
-// own evidence alone is, from its watch's start (the case's in-effect time, where the watch started), by the rule
-// guardEvidence keeps, the loop's own left out. An event of it brings the case back regressed, with a decided note.
+// own evidence alone is, from its recorded base cut (the proven effect for a legacy case), by the rule
+// sortGuard keeps, the loop's own left out. An event of it brings the case back regressed, with a decided note.
 // While there is none, a problem note says its signal is not watched, and that case reopen brings it back by hand.
 func (r *Runner) guardLost(ctx context.Context, c store.Case, p Package, has, dry bool) (Measured, bool) {
 	m := Measured{Case: c.ID, Title: c.Title, PR: p.PR, Guarded: true}
@@ -856,15 +836,16 @@ func (r *Runner) guardLost(ctx context.Context, c store.Case, p Package, has, dr
 	case has:
 		lost = "its package's plan holds no guard (a build from before guards saved it)"
 	}
-	back, err := r.guardEvidence(ctx, c, c.Deployed, nil)
+	result, err := r.guardTimeline(ctx, c, &p, nil, 0, 0)
+	back := result.recurrences
 	if err != nil {
 		return failed(err)
 	}
 	if len(back) == 0 {
 		if !dry {
 			title := guardLostTitle + c.Title
-			detail := fmt.Sprintf("The case closed as guarded, and %s, so its signal is not read: only an event of the case's own evidence from its watch's start, %s, brings it back. "+
-				"To bring it back on other evidence: momentum case reopen %s --evidence REF --why WHY.", lost, c.Deployed.UTC().Format(time.DateTime), c.ID)
+			detail := fmt.Sprintf("The case closed as guarded, and %s, so its signal is not read: only an event of the case's own evidence from its base cut, %s, brings it back. "+
+				"To bring it back on other evidence: momentum case reopen %s --evidence REF --why WHY.", lost, guardTimesOf(c, &p).cut().UTC().Format(time.DateTime), c.ID)
 			if has {
 				p.Case = c.ID
 				r.problem(ctx, &p, title, detail)
@@ -875,7 +856,7 @@ func (r *Runner) guardLost(ctx context.Context, c store.Case, p Package, has, dr
 		return Measured{}, false
 	}
 	m.Status = "back"
-	m.Why = fmt.Sprintf("the problem it guarded against came back: %d events of the case's own evidence after its watch began, the first at %s (%s, so its signal was not read)",
+	m.Why = fmt.Sprintf("the problem it guarded against came back: %d events of the case's own evidence after its change reached the base, the first at %s (%s, so its signal was not read)",
 		len(back), earliest(back).UTC().Format(time.DateTime), lost)
 	if dry {
 		return m, true
@@ -912,7 +893,7 @@ func (r *Runner) guardLostNote(ctx context.Context, caseID, title, detail string
 }
 
 // guardBack is the watch of a case closed as guarded: the guard said its problem would not come back, so the first
-// event its signal counts from the watch's first start, or of the case's own evidence dated from then, brings the case
+// event its signal counts from the base cut, or of the case's own evidence dated from then, brings the case
 // back, regressed, with a decided note. The case store leaves a guarded case's evidence to it. It reads the case's
 // evidence on every pass, and the signal's rows the store wrote or rewrote since the last (Package.GuardSeq, the store's
 // write sequence): an event dated inside the watch and stored after the close counts, and so does a row rewritten
@@ -932,27 +913,59 @@ func (r *Runner) guardBack(ctx context.Context, c store.Case, p *Package, plan P
 	if err != nil {
 		return failed(err)
 	}
-	// the case's own evidence on every pass, whatever the sequence says: evidence filed between the closing pass's
-	// read and its close is read now
-	back, err := r.guardEvidence(ctx, c, guardStart(c, p), nil)
+	after := c.GuardCursor
+	if after < 0 || seq < after || seq < p.GuardSeq {
+		after = 0 // legacy case or an observed reset; otherwise a restore carries its own scan position
+	}
+	result, err := r.guardTimeline(ctx, c, p, &plan, after, seq)
 	if err != nil {
 		return failed(err)
 	}
-	after := p.GuardSeq
-	switch {
-	case len(back) > 0:
-	case seq == p.GuardSeq:
-		return Measured{}, false
-	case seq < p.GuardSeq:
-		after = 0 // a store whose sequence went below the cursor (restored, or made anew): read it once from the start
-	}
+	back := result.recurrences
 	if len(back) == 0 {
-		if back, err = recurrencesWritten(ctx, r.Store, plan, guardStart(c, p), time.Time{}, r.Dir, after, seq); err != nil {
+		chosen := p.Plan.Guard
+		why, err := r.guardAdmission(ctx, c, p, result.own)
+		if err != nil {
 			return failed(err)
 		}
-	}
-	if len(back) == 0 {
-		if !dry {
+		if why != "" {
+			if !dry {
+				if err := r.Store.ReviseGuard(ctx, c.ID, c.Episode, c.Measurement.Before, c.Measurement.Exposure,
+					c.Measurement.Watched, 0, why); err != nil {
+					return failed(err)
+				}
+				if p.Result != nil {
+					p.Result.Effect, p.Result.Recur, p.Result.NoRate = why, 0, true
+					if err := r.Ship.save(p); err != nil {
+						return failed(err)
+					}
+				}
+				r.problem(ctx, p, measure.GuardManual+": "+c.Title, why)
+			}
+			return Measured{Case: c.ID, Title: c.Title, Guarded: true, Status: "held", Why: why}, true
+		}
+		if chosen != p.Plan.Guard {
+			times := guardTimesOf(c, p)
+			g := p.Plan.Guard
+			watched, err := guardWatched(ctx, r.Store, p, *p.Plan, nil, times.watch, times.end, r.Dir)
+			if err != nil {
+				return failed(err)
+			}
+			res := measure.Guarded(g.Incidents, g.Exposure, 0, len(watched), p.Plan.Units)
+			if !dry {
+				if err := r.Store.ReviseGuard(ctx, c.ID, c.Episode, g.Incidents, g.Exposure, res.Watched, res.Recur, res.Effect); err != nil {
+					return failed(err)
+				}
+				p.Result = &res
+			}
+		}
+		if !dry && strings.HasPrefix(p.Problem, measure.GuardManual+":") {
+			r.resolve(ctx, p)
+		}
+		if !dry && (seq != p.GuardSeq || seq != c.GuardCursor || chosen != p.Plan.Guard) {
+			if err := r.Store.RememberGuardCursor(ctx, c.ID, c.Episode, seq); err != nil {
+				return failed(err)
+			}
 			p.GuardSeq = seq
 			if err := r.Ship.save(p); err != nil {
 				return failed(err)
@@ -961,7 +974,7 @@ func (r *Runner) guardBack(ctx context.Context, c store.Case, p *Package, plan P
 		return Measured{}, false
 	}
 	m.Status = "back"
-	m.Why = fmt.Sprintf("the problem it guarded against came back: %d events after its watch began, the first at %s", len(back), earliest(back).UTC().Format(time.DateTime))
+	m.Why = fmt.Sprintf("the problem it guarded against came back: %d events after its change reached the base, the first at %s", len(back), earliest(back).UTC().Format(time.DateTime))
 	if dry {
 		return m, true
 	}

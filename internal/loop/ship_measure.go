@@ -92,7 +92,7 @@ func (s *Ship) deploymentReceipt(ctx context.Context, p Package) error {
 		if p.Plan.Replay {
 			window = " Judged by its detector replay, not measured: it closes as a detector fix once it is in effect."
 		} else if g := p.Plan.Guard; g != nil && p.Plan.Units != "" {
-			window = fmt.Sprintf(" Guarded, not measured: it watches %s for a recurrence from when it first takes effect; %d incidents in %d %s before it. One recurrence brings the case back; no recurrence closes it as guarded, with P, had the problem kept happening. A problem that stopped by itself shows the same.",
+			window = fmt.Sprintf(" Guarded, not measured: recurrences count from when the change reaches its base. Exposure is watched for %s from first effect, after %d incidents in %d %s of history. One recurrence brings the case back. It otherwise closes as guarded, with P, had the problem kept happening. A problem that stopped by itself shows the same.",
 				days(guardRetention), g.Incidents, g.Exposure, p.Plan.Units)
 		}
 	}

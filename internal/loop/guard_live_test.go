@@ -115,7 +115,7 @@ func TestARecurrenceIsActedOnBeforeAnyWaitForASource(t *testing.T) {
 
 // A change with none of its files in the checkout (it only deletes) has no file to date its checkout by: its watch
 // starts when the measure step first sees it in effect, two days after its landing here, and a failure between the
-// landing and then is no recurrence.
+// landing and then is a recurrence outside watched exposure.
 func TestADeletionOnlyChangeWatchesFromItsSighting(t *testing.T) {
 	m := guarded(t, time.Hour, toolSignal.Source, nil)
 	run(t, m.repo, "git", "checkout", "-q", "HEAD~1") // the checkout does not hold it yet
@@ -130,7 +130,7 @@ func TestADeletionOnlyChangeWatchesFromItsSighting(t *testing.T) {
 	m.pass(t, Options{})
 	m.clock = m.clock.Add(time.Hour)
 	got := m.pass(t, Options{})
-	if p, _, _ := m.r.Ship.Load(m.c.ID); !p.GuardFrom.Equal(landed.Add(2*aDay)) || got.Status == "held" || m.theCase(t).Measurement.After != 0 {
+	if p, _, _ := m.r.Ship.Load(m.c.ID); !p.GuardFrom.Equal(landed.Add(2*aDay)) || got.Status != "held" || m.theCase(t).Measurement.After != 1 || !strings.Contains(got.Result.Effect, "outside watched exposure") {
 		t.Fatalf("its watch's start %s (landed %s): %+v", p.GuardFrom, landed, got)
 	}
 }
@@ -576,11 +576,12 @@ func simulateGuard(t *testing.T, h simHistory) {
 		}
 		switch {
 		case !recurStored.IsZero(): // Acts
-			if !(got.Status == store.CaseOpen || got.Status == store.CaseTesting || got.Status == store.CaseMeasuring && got.Measurement.After > 0) {
+			if !(got.Status == store.CaseOpen || got.Status == store.CaseTesting ||
+				(got.Status == store.CaseMeasuring || got.Status == store.CaseDeployed) && got.Measurement.After > 0) {
 				t.Fatalf("+%s: a recurrence stored at +%s was not acted on: case %s %s (%s)", at.Sub(plan0), recurStored.Sub(plan0), got.Status, got.Reason, why)
 			}
 			// during the watch a live loop rolls its change back, and one that is not holds the rollback
-			if h.live && got.Status == store.CaseMeasuring || !h.live && got.Status == store.CaseTesting {
+			if h.live && (got.Status == store.CaseMeasuring || got.Status == store.CaseDeployed) || !h.live && got.Status == store.CaseTesting {
 				t.Fatalf("+%s: a recurrence during the watch, the loop live %v: case %s (%s)", at.Sub(plan0), h.live, got.Status, why)
 			}
 			if acted == "" {
@@ -971,7 +972,7 @@ func TestAGuardsRecurrenceWhileOutOfEffectIsActedOnAtTheNextPass(t *testing.T) {
 	}
 	put(t, m.st, []store.Event{toolResult("again", start.Add(2*aDay+time.Hour), "again", true)})
 	m.clock = start.Add(2*aDay + 2*time.Hour)
-	if got := m.pass(t, Options{}); got.Status != "held" || got.Result == nil || got.Result.Watched != 25 || !strings.Contains(got.Why, "1 of 25 session hours watched") {
+	if got := m.pass(t, Options{}); got.Status != "held" || got.Result == nil || got.Result.Watched != 25 || !strings.Contains(got.Why, "1 outside watched exposure") {
 		t.Fatalf("a recurrence while out of effect, at the next pass: %+v %+v", got, got.Result)
 	}
 }

@@ -155,7 +155,7 @@ var keptColumns = []struct {
 	{"notes", [][2]string{{"done_event", "TEXT NOT NULL DEFAULT ''"}, {"raised", "INTEGER NOT NULL DEFAULT 0"}}},
 	{"loop_runs", loopRunColumns},
 	{"cases", [][2]string{{"episode", "INTEGER NOT NULL DEFAULT 1"}, {"guard_exposure", "INTEGER NOT NULL DEFAULT 0"}, {"guard_watched", "INTEGER NOT NULL DEFAULT 0"},
-		{"guard_recur", "REAL NOT NULL DEFAULT 0"}}},
+		{"guard_recur", "REAL NOT NULL DEFAULT 0"}, {"guard_reached", "INTEGER NOT NULL DEFAULT 0"}, {"guard_cursor", "INTEGER NOT NULL DEFAULT -1"}}},
 	{"capacity_runs", [][2]string{{"blind", "INTEGER NOT NULL DEFAULT 0"}}},
 	// NULL is not recorded (a build from before them stores neither, and evidence that is no event records neither);
 	// '' is recorded as none
