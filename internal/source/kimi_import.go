@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"regexp"
 	"strings"
 	"unicode"
 	"unicode/utf16"
@@ -40,6 +41,11 @@ func kimiClientDisplayOffset(wire, display string, importedAt int64, observedCop
 	matched := int64(-1)
 	// For a longer display the importer itself cannot have supplied it.
 	couldBeCopied := !observedCopiedDisplay && kimiUTF16Prefix(display, 200) == display
+	// A cut surrogate in the imported string has already decoded as U+FFFD.
+	// The original wire text still contains the full character instead.
+	if couldBeCopied && strings.ContainsRune(display, '\uFFFD') {
+		return -1
+	}
 	sawCopiedPrompt := false
 	for offset := int64(0); ; {
 		line, err := rd.ReadBytes('\n')
@@ -56,16 +62,19 @@ func kimiClientDisplayOffset(wire, display string, importedAt int64, observedCop
 					// The importer clips its source display to 200 UTF-16 units. Its wire
 					// may wrap that text in a rendered history, or omit it under its token budget.
 					text := nativeText(row["input"])
-					if couldBeCopied && (strings.Contains(text, display) || strings.Contains(text, "[Earlier source text omitted:") ||
+					if couldBeCopied && (strings.Contains(text, display) || strings.Contains(importedImageLines.ReplaceAllString(text, ""), display) ||
+						strings.Contains(text, "[Earlier source text omitted:") ||
 						strings.Contains(text, "are below and earlier turns are only in the full history.")) {
 						return -1
 					}
-				} else if (kind == "turn.prompt" || kind == "turn.steer") && number(row, "time") >= importedAt &&
-					kimiWireDisplay(row) == display {
-					if matched >= 0 {
+				} else if (kind == "turn.prompt" || kind == "turn.steer") && number(row, "time") >= importedAt {
+					text, known := kimiWireDisplay(row)
+					if !known || text == display && matched >= 0 {
 						return -1
 					}
-					matched = offset
+					if text == display {
+						matched = offset
+					}
 				}
 			}
 		}
@@ -79,10 +88,24 @@ func kimiClientDisplayOffset(wire, display string, importedAt int64, observedCop
 	}
 }
 
-// Match the ordinary display a client writes before it submits text. A marked skill or
-// hook body is added later. Kimi folds whitespace and clips at 4000 JavaScript string
-// units. A sanitized or client-transformed display that cannot be matched stays unknown.
-func kimiWireDisplay(row map[string]any) string {
+// Kimi Code 2.5.2 promptMetadataText.ts, mediaRef.ts and image-compress.ts determine
+// the displayed text. Redaction happens before whitespace folding and UTF-16 clipping.
+// An unrecoverable row is a possible match, so it prevents crediting another row.
+const kimiJSWhitespace = `[\t-\r \x{00a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}\x{feff}]`
+const kimiJSNonspace = `[^\t-\r \x{00a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}\x{feff}]`
+
+// The upstream /i expressions lack the /u flag. Only ASCII upper/lowercase
+// pairs match these key names (Go's (?i) would also accept e.g. the Kelvin sign).
+var kimiPrivateDisplay = regexp.MustCompile(`(?s)-----[bB][eE][gG][iI][nN] [^-]*[pP][rR][iI][vV][aA][tT][eE] [kK][eE][yY]-----.*?-----[eE][nN][dD] [^-]*[pP][rR][iI][vV][aA][tT][eE] [kK][eE][yY]-----`)
+var kimiBearerDisplay = regexp.MustCompile(`\b([aA][uU][tT][hH][oO][rR][iI][zZ][aA][tT][iI][oO][nN])` + kimiJSWhitespace + `*:` + kimiJSWhitespace + `*[bB][eE][aA][rR][eE][rR]` + kimiJSWhitespace + `+` + kimiJSNonspace + `+`)
+var kimiSecretDisplay = regexp.MustCompile(`\b([aA][pP][iI][_-]?[kK][eE][yY]|[tT][oO][kK][eE][nN]|[sS][eE][cC][rR][eE][tT]|[pP][aA][sS][sS][wW][oO][rR][dD]|[pP][aA][sS][sS][wW][dD]|[pP][wW][dD])\b` + kimiJSWhitespace + `*[:=]` + kimiJSWhitespace + `*(?:"[^"]*"|'[^']*'|` + kimiJSNonspace + `+)`)
+var kimiAPIKeyDisplay = regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{12,}\b`)
+var kimiTokenDisplay = regexp.MustCompile(`\b[A-Za-z0-9][A-Za-z0-9+/=_-]{39,}\b`)
+var kimiMediaDisplay = regexp.MustCompile(`^<(image|video|audio|file)\b[^>]*?\bpath="[^"]*"[^>]*>(?:</(image|video|audio|file)>)?$`)
+var kimiCaptionDisplay = regexp.MustCompile(`(?s)` + regexp.QuoteMeta(kimiNoteOpen) + `.*?</system>`)
+var importedImageLines = regexp.MustCompile(`(?m)^(?:\[Imported image reference: [^\r\n\x{2028}\x{2029}]*\]|<image name=[^\r\n\x{2028}\x{2029}]*>|</image>)$`)
+
+func kimiWireDisplay(row map[string]any) (string, bool) {
 	var text []string
 	origin := object(row["origin"])
 	if meta, _ := origin["clientMetadata"].([]any); len(meta) != 0 {
@@ -96,28 +119,53 @@ func kimiWireDisplay(row map[string]any) string {
 		}
 	}
 	if text == nil {
-		parts, _ := row["input"].([]any)
+		parts, ok := row["input"].([]any)
+		if !ok {
+			return "", false
+		}
 		for _, entry := range parts {
 			p := object(entry)
-			if _, generated := object(p["meta"])["source"]; generated {
-				continue
+			if generated, marked := object(p["meta"])["source"]; marked {
+				if generated == kimiSkillSource || generated == kimiHookSource {
+					continue
+				}
+				return "", false
 			}
 			switch str(p, "type") {
 			case "text":
-				text = append(text, str(p, "text"))
+				t, ok := p["text"].(string)
+				if !ok {
+					return "", false
+				}
+				media := kimiMediaDisplay.FindStringSubmatch(strings.TrimFunc(t, func(r rune) bool {
+					return unicode.IsSpace(r) && r != '\u0085' || r == '\uFEFF'
+				}))
+				if media != nil && (media[2] == "" || media[1] == media[2]) {
+					continue
+				}
+				text = append(text, kimiCaptionDisplay.ReplaceAllString(t, ""))
 			case "image_url":
 				text = append(text, "[image]")
 			case "audio_url":
 				text = append(text, "[audio]")
 			case "video_url":
 				text = append(text, "[video]")
+			case "think":
+				continue
+			default:
+				return "", false
 			}
 		}
 	}
-	words := strings.FieldsFunc(strings.Join(text, "\n"), func(r rune) bool {
+	raw := kimiPrivateDisplay.ReplaceAllString(strings.Join(text, "\n"), "[redacted]")
+	raw = kimiBearerDisplay.ReplaceAllString(raw, "${1}: Bearer [redacted]")
+	raw = kimiSecretDisplay.ReplaceAllString(raw, "${1}=[redacted]")
+	raw = kimiAPIKeyDisplay.ReplaceAllString(raw, "[redacted]")
+	raw = kimiTokenDisplay.ReplaceAllString(raw, "[redacted]")
+	words := strings.FieldsFunc(raw, func(r rune) bool {
 		return unicode.IsSpace(r) || unicode.IsControl(r) || r == '\uFEFF'
 	})
-	return kimiUTF16Prefix(strings.Join(words, " "), 4000)
+	return kimiUTF16Prefix(strings.Join(words, " "), 4000), true
 }
 
 func kimiUTF16Prefix(text string, limit int) string {

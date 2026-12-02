@@ -326,6 +326,47 @@ func TestKimiImportedDisplayDoesNotCreditAnotherReadOfTheSameWords(t *testing.T)
 	}
 }
 
+func TestKimiDisplayCollisionNeverCreditsTheLiteralPrintPrompt(t *testing.T) {
+	const words = "marker-7f3a text"
+	text := func(s string) any { return map[string]any{"type": "text", "text": s} }
+	for _, tc := range []struct {
+		name, copied, display string
+		client                []any
+	}{
+		{"redacted assignment", "original", words + " token=[redacted]", []any{text(words + " token=sample")}},
+		{"redacted bearer", "original", words + " Authorization: Bearer [redacted]", []any{text(words + " Authorization: Bearer sample")}},
+		{"redacted key", "original", words + " [redacted]", []any{text(words + " sk-" + strings.Repeat("a", 12))}},
+		{"redacted long string", "original", words + " [redacted]", []any{text(words + " " + strings.Repeat("a", 40))}},
+		{"redacted key block", "original", words + " [redacted]", []any{text(words + " -----BEGIN FAKE PRIVATE KEY-----\nexample\n-----END FAKE PRIVATE KEY-----")}},
+		{"standalone file", "original", words, []any{text(words), text(`<file path="relative/synthetic.dat"></file>`)}},
+		{"image caption", "original", words, []any{text(words + " " + kimiNoteOpen + " extra\nline</system>")}},
+		{"unknown content form", "original", words, []any{text("unrecognized input"), map[string]any{"type": "future_content"}}},
+		{"unknown source", "original", words, []any{map[string]any{"type": "text", "text": "unrecognized input", "meta": map[string]string{"source": "future writer"}}}},
+		{"bisected copy", strings.Repeat("x", 199) + "🌿", strings.Repeat("x", 199) + "\uFFFD", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			path := filepath.Join(home, ".kimi-code", "sessions", "fixture", "run", "agents", "main", "wire.jsonl")
+			rows := []map[string]any{kimiPrompt("<user>\n" + tc.copied + "\n</user>")}
+			if tc.client != nil {
+				live := kimiPrompt("")
+				live["input"], live["turnId"], live["time"] = tc.client, 1, int64(1780000003000)
+				rows = append(rows, live)
+			}
+			print := kimiPrompt(tc.display)
+			print["turnId"], print["time"] = 2, int64(1780000004000)
+			rows = append(rows, print)
+			writeJSONLines(t, path, rows...)
+			kimiImportedState(t, path, "codex", tc.display, 1780000005000)
+			st := openStore(t)
+			ingest(t, transcripts(home), st)
+			if owners := ownerTexts(t, st); len(owners) != 0 {
+				t.Fatalf("ambiguous display assigned to %v", owners)
+			}
+		})
+	}
+}
+
 func TestKimiVersionTwoImportReplacesHeadlessOwnerRows(t *testing.T) {
 	home := t.TempDir()
 	path := filepath.Join(home, ".kimi-code", "sessions", "fixture", "run", "agents", "main", "wire.jsonl")
