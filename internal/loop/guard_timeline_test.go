@@ -318,6 +318,44 @@ func TestGuardTimelineLateHistoricalSignalRevisesClosedFigures(t *testing.T) {
 	}
 }
 
+func TestGuardTimelineRecountsFiledHistoryAfterADuplicateMerges(t *testing.T) {
+	for _, late := range []bool{false, true} {
+		t.Run(fmt.Sprintf("merged-after-close=%t", late), func(t *testing.T) {
+			m := guarded(t, time.Hour, toolSignal.Source, nil)
+			event := toolResult("duplicate-burst", m.planAt.Add(-23*aDay), "joined", true)
+			put(t, m.st, []store.Event{event})
+			dup := testingCaseOf(t, m.st, "filed-by-duplicate", []store.Event{event})
+			event.TS = m.planAt.Add(-100 * aDay)
+			put(t, m.st, []store.Event{event})
+			merge := func() {
+				if _, err := m.st.CloseCase(t.Context(), dup.ID, store.Duplicate, m.c.ID, "same problem", "review"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !late {
+				merge()
+			}
+			closeGuarded(t, m)
+			if late {
+				merge()
+			}
+			check := func(wantHits, wantExposure int) {
+				if _, err := m.passes(t, Options{}); err != nil {
+					t.Fatal(err)
+				}
+				c := m.theCase(t)
+				if c.Reason != store.Guarded || c.Measurement.Before != wantHits || c.Measurement.Exposure != wantExposure {
+					t.Fatalf("closed history %+v, want %d incidents in %d units", c.Measurement, wantHits, wantExposure)
+				}
+			}
+			check(3, 685) // the filed event joins two bursts, wherever its stored date moved
+			event.Summary = "a different failure"
+			put(t, m.st, []store.Event{event})
+			check(4, 684) // its signal membership changed with its stored date still outside the interval
+		})
+	}
+}
+
 func TestGuardTimelineContentLandingCapsFutureCommitClock(t *testing.T) {
 	ctx := t.Context()
 	s, c, f, p := proposedHand(t)

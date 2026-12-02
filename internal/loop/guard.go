@@ -740,7 +740,7 @@ func (r *Runner) guardCase(ctx context.Context, c store.Case, p *Package, plan P
 	from, end := times.watch, times.end
 	m.Due = end
 	// the write sequence before any count: a row written after it is read by the next pass, after the close too
-	seq, err := r.Store.Seq(ctx)
+	seq, filed, err := r.Store.GuardPosition(ctx, c.ID, times.cut())
 	if err != nil {
 		return failed(err)
 	}
@@ -796,7 +796,7 @@ func (r *Runner) guardCase(ctx context.Context, c store.Case, p *Package, plan P
 	if err := r.Ship.save(p); err != nil {
 		return failed(err)
 	}
-	if err := r.Store.RememberGuardCursor(ctx, c.ID, c.Episode, seq); err != nil {
+	if err := r.Store.RememberGuardCursor(ctx, c.ID, c.Episode, seq, filed); err != nil {
 		return failed(err)
 	}
 	chance := "The history holds no incident after its first, so there is no rate to compare."
@@ -922,7 +922,8 @@ func (r *Runner) guardBack(ctx context.Context, c store.Case, p *Package, plan P
 	} else if !dry && strings.HasPrefix(p.Problem, "the signal's source stopped:") {
 		r.resolve(ctx, p)
 	}
-	seq, err := r.Store.Seq(ctx)
+	times := guardTimesOf(c, p)
+	seq, filed, err := r.Store.GuardPosition(ctx, c.ID, times.cut())
 	if err != nil {
 		return failed(err)
 	}
@@ -947,12 +948,11 @@ func (r *Runner) guardBack(ctx context.Context, c store.Case, p *Package, plan P
 		if len(plan.Sources) == 0 {
 			plan.Sources = guardCounted(Plan{Sources: recorded, Signal: plan.Signal}, p.Omitted).Sources
 		}
-		times := guardTimesOf(c, p)
 		begun := chosen.Begun
 		if begun.IsZero() {
 			begun = chosen.Since
 		}
-		changed, err := r.Store.GuardSpanChanged(ctx, plan.Sources, begun, times.end, after, seq)
+		changed, err := r.Store.GuardSpanChanged(ctx, c.ID, plan.Sources, begun, times.end, after, seq)
 		if err != nil {
 			return failed(err)
 		}
@@ -980,7 +980,7 @@ func (r *Runner) guardBack(ctx context.Context, c store.Case, p *Package, plan P
 			}
 			return Measured{Case: c.ID, Title: c.Title, Guarded: true, Status: "held", Why: why}, true
 		}
-		recount := changed || chosen != plan.Guard || strings.HasPrefix(c.Measurement.Effect, measure.GuardManual)
+		recount := changed || filed != c.GuardFiled || chosen != plan.Guard || strings.HasPrefix(c.Measurement.Effect, measure.GuardManual)
 		if recount {
 			g, res, err := r.guardCloseFigures(ctx, c, p, plan, times, recorded)
 			if err != nil {
@@ -1001,7 +1001,7 @@ func (r *Runner) guardBack(ctx context.Context, c store.Case, p *Package, plan P
 			if err := r.Ship.save(p); err != nil {
 				return failed(err)
 			}
-			if err := r.Store.RememberGuardCursor(ctx, c.ID, c.Episode, seq); err != nil {
+			if err := r.Store.RememberGuardCursor(ctx, c.ID, c.Episode, seq, filed); err != nil {
 				return failed(err)
 			}
 		}

@@ -142,6 +142,7 @@ type Case struct {
 	Deployed       time.Time // when its change went in, which its measurement counts from
 	GuardReached   time.Time // first proved presence on the base for this guard, retained if its package is lost
 	GuardCursor    int64     // last observed events.seq in this database for this guarded close, -1 on legacy databases
+	GuardFiled     int       // historical event references seen by the same pass, -1 before its first read
 	Back           time.Time // when it last came back after a close: its retention counts from the later of this and Opened
 	Package        string    // its change package's directory
 	Measurement    Measurement
@@ -279,7 +280,7 @@ func newCaseID() string {
 
 const caseColumns = `id, family, title, status, reason, merged_into, mechanism, alternatives, next_test, benefit, cost_usd,
   cost_tokens, cost_ms, runs, closed_evidence, opened, updated, seen, closed, deployed, package, window_ms, before_n,
-  after_n, effect, back, episode, guard_exposure, guard_watched, guard_recur, guard_reached, guard_cursor`
+  after_n, effect, back, episode, guard_exposure, guard_watched, guard_recur, guard_reached, guard_cursor, guard_filed`
 
 func scanCase(row interface{ Scan(...any) error }) (Case, error) {
 	var c Case
@@ -288,7 +289,7 @@ func scanCase(row interface{ Scan(...any) error }) (Case, error) {
 	if err := row.Scan(&c.ID, &c.Family, &c.Title, &status, &reason, &c.Into, &c.Mechanism, &alts, &c.NextTest, &c.Benefit,
 		&c.Cost.USD, &c.Cost.Tokens, &costMS, &c.Cost.Runs, &c.ClosedEvidence, &opened, &updated, &seen, &closed, &deployed,
 		&c.Package, &window, &c.Measurement.Before, &c.Measurement.After, &c.Measurement.Effect, &back, &c.Episode, &c.Measurement.Exposure,
-		&c.Measurement.Watched, &c.Measurement.Recur, &reached, &c.GuardCursor); err != nil {
+		&c.Measurement.Watched, &c.Measurement.Recur, &reached, &c.GuardCursor, &c.GuardFiled); err != nil {
 		return Case{}, err
 	}
 	c.Status, c.Reason = CaseStatus(status), CloseReason(reason)
@@ -1678,7 +1679,7 @@ func (s *Store) DeployCase(ctx context.Context, id, pkg string, at time.Time, wh
 	if pkg == "" || at.IsZero() {
 		return Case{}, badCase("a deployed case names its package and when its change went in")
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE cases SET status = ?, package = ?, deployed = ?, guard_reached = 0, guard_cursor = -1, updated = ? WHERE id = ?`,
+	if _, err := tx.ExecContext(ctx, `UPDATE cases SET status = ?, package = ?, deployed = ?, guard_reached = 0, guard_cursor = -1, guard_filed = -1, updated = ? WHERE id = ?`,
 		CaseDeployed, pkg, at.UnixMilli(), time.Now().UnixMilli(), c.ID); err != nil {
 		return Case{}, err
 	}
@@ -1860,14 +1861,14 @@ func (s *Store) CloseMeasured(ctx context.Context, id string, after int, effect,
 // reason.
 const clearGuard = `window_ms = CASE WHEN ` + guardRow + ` THEN 0 ELSE window_ms END, before_n = CASE WHEN ` + guardRow + ` THEN 0 ELSE before_n END,
   after_n = CASE WHEN ` + guardRow + ` THEN 0 ELSE after_n END, effect = CASE WHEN ` + guardRow + ` THEN '' ELSE effect END,
-  guard_exposure = 0, guard_watched = 0, guard_recur = 0, guard_reached = 0, guard_cursor = -1`
+  guard_exposure = 0, guard_watched = 0, guard_recur = 0, guard_reached = 0, guard_cursor = -1, guard_filed = -1`
 
 // guardRow says in SQL that a case's measurement columns are a guard's (Measurement.Guarded).
 const guardRow = "(guard_reached != 0 OR guard_exposure > 0 OR reason = '" + string(Guarded) + "')"
 
 // clearMeasurement empties every measurement and guard column: a rollback of a measuring change takes the change
 // away, and with it what was measured of it.
-const clearMeasurement = `guard_exposure = 0, guard_watched = 0, guard_recur = 0, guard_reached = 0, guard_cursor = -1, window_ms = 0, before_n = 0, after_n = 0, effect = ''`
+const clearMeasurement = `guard_exposure = 0, guard_watched = 0, guard_recur = 0, guard_reached = 0, guard_cursor = -1, guard_filed = -1, window_ms = 0, before_n = 0, after_n = 0, effect = ''`
 
 // RememberGuardBase keeps the package's immutable cut on the case too. The watch
 // can still classify filed evidence if a package is unavailable after the close.
@@ -1877,12 +1878,11 @@ func (s *Store) RememberGuardBase(ctx context.Context, id string, reached time.T
 	return err
 }
 
-// RememberGuardCursor keeps the sequence with the events whose writes it follows.
-// Restoring a store restores its own cursor too, even if its counter catches up
-// to a newer package's sequence before the next pass.
-func (s *Store) RememberGuardCursor(ctx context.Context, id string, episode, seq int64) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE cases SET guard_cursor = ? WHERE id = ? AND episode = ? AND
-	  (status = ? OR (status = ? AND reason = ?))`, seq, id, episode, CaseMeasuring, CaseClosed, Guarded)
+// RememberGuardCursor keeps the pass's event sequence and historical evidence count in the database it read.
+// A duplicate adds references without writing their events. A restore carries both scan positions with the rows.
+func (s *Store) RememberGuardCursor(ctx context.Context, id string, episode, seq int64, filed int) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE cases SET guard_cursor = ?, guard_filed = ? WHERE id = ? AND episode = ? AND
+	  (status = ? OR (status = ? AND reason = ?))`, seq, filed, id, episode, CaseMeasuring, CaseClosed, Guarded)
 	return err
 }
 

@@ -155,7 +155,8 @@ var keptColumns = []struct {
 	{"notes", [][2]string{{"done_event", "TEXT NOT NULL DEFAULT ''"}, {"raised", "INTEGER NOT NULL DEFAULT 0"}}},
 	{"loop_runs", loopRunColumns},
 	{"cases", [][2]string{{"episode", "INTEGER NOT NULL DEFAULT 1"}, {"guard_exposure", "INTEGER NOT NULL DEFAULT 0"}, {"guard_watched", "INTEGER NOT NULL DEFAULT 0"},
-		{"guard_recur", "REAL NOT NULL DEFAULT 0"}, {"guard_reached", "INTEGER NOT NULL DEFAULT 0"}, {"guard_cursor", "INTEGER NOT NULL DEFAULT -1"}}},
+		{"guard_recur", "REAL NOT NULL DEFAULT 0"}, {"guard_reached", "INTEGER NOT NULL DEFAULT 0"}, {"guard_cursor", "INTEGER NOT NULL DEFAULT -1"},
+		{"guard_filed", "INTEGER NOT NULL DEFAULT -1"}}},
 	{"event_seq", [][2]string{{"guard_invalidated", "INTEGER NOT NULL DEFAULT 0"}}},
 	{"capacity_runs", [][2]string{{"blind", "INTEGER NOT NULL DEFAULT 0"}}},
 	// NULL is not recorded (a build from before them stores neither, and evidence that is no event records neither);
@@ -809,19 +810,34 @@ func CleanCwd(cwd string) string {
 	return filepath.Clean(cwd)
 }
 
+const lastEventSeq = `MAX(COALESCE((SELECT n FROM event_seq WHERE id = 1), 0), COALESCE((SELECT MAX(seq) FROM events), 0))`
+
 // Seq is the sequence number of the store's last write of events: every event a later write stores or rewrites has
 // a higher one. The counter never goes down, whatever rows a rebuild or a stale file's drop deletes, and a row an older
 // build writes takes a number from it too (the seq triggers).
 func (s *Store) Seq(ctx context.Context) (int64, error) {
 	var seq int64
-	err := s.db.QueryRowContext(ctx, `SELECT MAX(COALESCE((SELECT n FROM event_seq WHERE id = 1), 0), COALESCE((SELECT MAX(seq) FROM events), 0))`).Scan(&seq)
+	err := s.db.QueryRowContext(ctx, `SELECT `+lastEventSeq).Scan(&seq)
 	return seq, err
+}
+
+// GuardPosition captures both inputs before the pass reads them. Historical event
+// references accumulate on the live case, including duplicates whose merge writes
+// no event. Count the stored references before filtering by their event's current
+// directory: a rewrite can change that directory while another reference is filed.
+func (s *Store) GuardPosition(ctx context.Context, caseID string, cut time.Time) (seq int64, filed int, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT `+lastEventSeq+`,
+	  (SELECT COUNT(*) FROM case_evidence WHERE case_id = ? AND at < ? AND substr(ref, 1, 3) = 'ev:')`,
+		caseID, cut.UnixMilli()).Scan(&seq, &filed)
+	return
 }
 
 // GuardSpanChanged tests the bounded write range before recounting a closed
 // guard's history and exposure. A deletion or date rewrite can move a former
-// contributor outside the date query, so it invalidates the historical count.
-func (s *Store) GuardSpanChanged(ctx context.Context, sources []string, since, until time.Time, after, through int64) (bool, error) {
+// contributor outside the date query, so it invalidates the historical count. A filed
+// event can also change its signal membership after its stored date moved outside the
+// span. Its case reference indexes that event by the date the history actually uses.
+func (s *Store) GuardSpanChanged(ctx context.Context, caseID string, sources []string, since, until time.Time, after, through int64) (bool, error) {
 	if after == 0 {
 		return true, nil // a restored or legacy cursor
 	}
@@ -829,13 +845,16 @@ func (s *Store) GuardSpanChanged(ctx context.Context, sources []string, since, u
 		return false, nil
 	}
 	var changed bool
-	args := []any{after, after, through, since.UnixMilli(), until.UnixMilli()}
+	args := []any{caseID, after, through, since.UnixMilli(), until.UnixMilli()}
 	for _, source := range sources {
 		args = append(args, source)
 	}
-	q := `SELECT EXISTS(SELECT 1 FROM event_seq WHERE id = 1 AND guard_invalidated > ?)
-	  OR EXISTS(SELECT 1 FROM events INDEXED BY events_seq WHERE seq > ? AND seq <= ?
-	  AND ts >= ? AND ts < ? AND source IN (?` + strings.Repeat(",?", len(sources)-1) + `))`
+	q := `SELECT EXISTS(SELECT 1 FROM event_seq WHERE id = 1 AND guard_invalidated > ?2)
+	  OR EXISTS(SELECT 1 FROM events INDEXED BY events_seq WHERE seq > ?2 AND seq <= ?3
+	  AND ts >= ?4 AND ts < ?5 AND source IN (?` + strings.Repeat(",?", len(sources)-1) + `))
+	  OR EXISTS(SELECT 1 FROM case_evidence f CROSS JOIN events e ON e.id = substr(f.ref, 4)
+	  WHERE f.case_id = ?1 AND f.at >= ?4 AND f.at < ?5 AND substr(f.ref, 1, 3) = 'ev:'
+	  AND e.seq > ?2 AND e.seq <= ?3 AND (e.ts < ?4 OR e.ts >= ?5))`
 	err := s.db.QueryRowContext(ctx, q, args...).Scan(&changed)
 	return changed, err
 }
