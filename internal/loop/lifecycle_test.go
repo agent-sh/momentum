@@ -45,19 +45,15 @@ type lifeWorld struct {
 	writes  int
 	agent   string            // a file the agent or the owner wrote in the step: no write of momentum's
 	person  map[string]string // a branch a person pushed to, and the head they left ("" for one they deleted)
-	// the making of the package whose branch it was: a package made since reuses the case's branch as any preparation
-	// after an ended package does, and leases what it holds
-	personOf map[string]time.Time
-	before   Package       // the case's package before the step
-	ahead    time.Duration // how far the world's clock runs ahead of the real one: a week passing moves it
-	runs     int
-	steps    []string
+	before  Package           // the case's package before the step
+	ahead   time.Duration     // how far the world's clock runs ahead of the real one: a week passing moves it
+	runs    int
+	steps   []string
 }
 
 func newLifeWorld(t *testing.T) *lifeWorld {
 	t.Helper()
-	w := &lifeWorld{t: t, ctx: context.Background(), st: testStore(t), f: newRepo(t, nil), g: newRepo(t, nil), home: fakeHome(t), person: map[string]string{},
-		personOf: map[string]time.Time{}}
+	w := &lifeWorld{t: t, ctx: context.Background(), st: testStore(t), f: newRepo(t, nil), g: newRepo(t, nil), home: fakeHome(t), person: map[string]string{}}
 	w.other = filepath.Join(w.g.dir, "other")
 	run(t, w.g.dir, "git", "clone", "-q", w.g.origin, w.other)
 	w.ghState = filepath.Join(w.f.dir, "gh-state")
@@ -228,8 +224,6 @@ func (w *lifeWorld) personPushes(origin, branch string) {
 	commit := strings.TrimSpace(run(t, w.f.dir, "git", gitDir, "commit-tree", tree, "-p", head, "-m", "a person's own commit on the loop's pull request"))
 	run(t, w.f.dir, "git", gitDir, "update-ref", "refs/heads/"+branch, commit)
 	w.person[origin+" "+branch] = commit
-	p, _ := w.load()
-	w.personOf[origin+" "+branch] = p.Created
 }
 
 // the events: momentum's, and a person's or the world's (lifePeople)
@@ -478,7 +472,6 @@ func (w *lifeWorld) event(name string) error {
 			return refused("no branch")
 		}
 		w.person[origin+" "+p.Branch] = ""
-		w.personOf[origin+" "+p.Branch] = p.Created
 		return nil
 	case "the second case names the file":
 		raw, _ := json.Marshal(map[string]any{"repo": "", "config": ruleTarget, "episode": w.twin.Episode})
@@ -592,10 +585,14 @@ func (w *lifeWorld) invariants() {
 	t, ctx := w.t, w.ctx
 	t.Helper()
 	p, had := w.load()
-	// a package that has not ended is never replaced: the package before the step is the live one still, or it ended
-	if w.before.Case != "" && !ended(w.before) && (!had || !p.Created.Equal(w.before.Created)) {
-		t.Fatalf("steps %q: the %s package %s, made %s, gave way unended to %s %s made %s", w.steps, w.before.Kind, w.before.State,
-			w.before.Created.Format(time.RFC3339Nano), p.Kind, p.State, p.Created.Format(time.RFC3339Nano))
+	// A successor keeps the outgoing receipt and gets an independent generation and branch.
+	if w.before.Case != "" && (!had || p.Generation != w.before.Generation) {
+		if !had || p.Generation != w.before.Generation+1 || p.Branch == w.before.Branch {
+			t.Fatalf("steps %q: invalid package succession from %s to %s", w.steps, w.before.Branch, p.Branch)
+		}
+		if _, err := os.Stat(filepath.Join(w.s.pkgDir(w.c.ID), "past", archiveName(w.before), "package.json")); err != nil {
+			t.Fatalf("steps %q: outgoing receipt disappeared: %v", w.steps, err)
+		}
 	}
 	// only a package that ended is archived
 	for _, id := range []string{w.c.ID, w.twin.ID} {
@@ -625,13 +622,9 @@ func (w *lifeWorld) invariants() {
 			t.Fatalf("steps %q: momentum closed %s", w.steps, url)
 		}
 	}
-	// the loop never moves a branch head it did not publish, nor brings back a branch a person deleted, while the package
-	// whose branch it is lives; a package made after it ended reuses the case's branch, as every preparation does
+	// A person's head stays theirs across every package generation.
 	for key, head := range w.person {
 		origin, branch, _ := strings.Cut(key, " ")
-		if !had || !p.Created.Equal(w.personOf[key]) {
-			continue
-		}
 		if got, _ := runQuiet(w.f.dir, "git", "--git-dir="+origin, "rev-parse", "--verify", "-q", "refs/heads/"+branch); strings.TrimSpace(got) != head {
 			t.Fatalf("steps %q: the branch %s held a person's commit %s; it holds %q", w.steps, branch, head, strings.TrimSpace(got))
 		}
@@ -743,7 +736,7 @@ var lifeStarts = map[string][]string{
 }
 
 // The lifecycle of a case's packages keeps its invariants after every step (lifeWorld.invariants): a package that has
-// not ended is never replaced and only an ended one is archived, every open pull request is the live package's and
+// replaced is archived in its ended state, every open pull request is the live package's and
 // momentum closes none, the loop never moves a branch head it did not publish while its package lives, a standing
 // configuration note is a waiting package's, the stage the log shows is the package's, a review posts one line per
 // round, a week-old hold's note is raised, and nothing is written outside the loop's directories. An exhaustive pass

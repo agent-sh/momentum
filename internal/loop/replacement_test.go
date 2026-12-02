@@ -1,0 +1,238 @@
+package loop
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/agent-sh/momentum/internal/store"
+)
+
+func TestReplacementStagesAnIndependentPackageAndPreservesAnOccupiedBranch(t *testing.T) {
+	w := newLifeWorld(t)
+	if err := w.event("owner prepare"); err != nil {
+		t.Fatal(err)
+	}
+	old, _ := w.load()
+	run(t, w.f.dir, "git", "--git-dir="+w.f.origin, "update-ref", "refs/heads/"+old.Branch, old.BaseCommit)
+	w.personPushes(w.f.origin, old.Branch)
+	person := w.person[w.f.origin+" "+old.Branch]
+	if err := w.event("new episode, another repository"); err != nil {
+		t.Fatal(err)
+	}
+	_, _, why, err := w.r.pick(w.ctx, "failures", w.c.ID, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = w.event("pass prepare"); err != nil {
+		t.Fatalf("replacement blocked: %v (dry verdict %s)", err, why)
+	}
+	next, _ := w.load()
+	if next.Repo != "agent-sh/other" || next.Branch == old.Branch || next.Host == old.Host || next.PublishedHead != "" {
+		t.Fatalf("successor lacks independent identity: %+v", next)
+	}
+	if got := originHead(t, w.f, old.Branch); got != person {
+		t.Fatalf("outgoing remote moved: %s", got)
+	}
+	if _, err := os.Stat(filepath.Join(w.s.pkgDir(w.c.ID), "past", archiveName(old), "package.json")); err != nil {
+		t.Fatal(err)
+	}
+	run(t, w.g.dir, "git", "--git-dir="+w.g.origin, "update-ref", "refs/heads/"+next.Branch, next.BaseCommit)
+	w.personPushes(w.g.origin, next.Branch)
+	person = w.person[w.g.origin+" "+next.Branch]
+	if err := w.s.publish(w.ctx, &next, next.BaseCommit); err == nil {
+		t.Fatal("first publication adopted an occupied ref")
+	}
+	if got := originHead(t, w.g, next.Branch); got != person {
+		t.Fatal("occupied branch changed")
+	}
+}
+
+func TestReplacementRecoversEveryDurableBoundary(t *testing.T) {
+	for _, point := range []string{"replacement: staged", "replacement: withdrawal recorded", "replacement: archived", "replacement: installed", "replacement: recorded"} {
+		t.Run(point, func(t *testing.T) {
+			w := newLifeWorld(t)
+			if err := w.event("owner prepare"); err != nil {
+				t.Fatal(err)
+			}
+			old, _ := w.load()
+			if err := w.event("new episode, another repository"); err != nil {
+				t.Fatal(err)
+			}
+			stop := errors.New("synthetic interruption")
+			w.s.Crash = func(at string) error {
+				if at == point {
+					return stop
+				}
+				return nil
+			}
+			if err := w.event("pass prepare"); !errors.Is(err, stop) {
+				t.Fatalf("interruption at %s: %v", point, err)
+			}
+			w.s.Crash = nil
+			if err := w.event("pass prepare"); err != nil {
+				t.Fatal(err)
+			}
+			next, _ := w.load()
+			if next.Generation != old.Generation+1 || next.Repo != "agent-sh/other" {
+				t.Fatalf("replayed successor: %+v", next)
+			}
+			if _, err := os.Stat(w.s.transitionPath(w.c.ID)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("unfinished receipt: %v", err)
+			}
+			log, err := w.st.CaseLog(w.ctx, w.c.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			count := 0
+			for _, line := range log {
+				if line.Action == ActionWithdrawn && strings.Contains(line.Detail, old.Branch) {
+					count++
+				}
+			}
+			if count != 1 {
+				t.Fatalf("%d outgoing records after replay", count)
+			}
+		})
+	}
+}
+
+func TestAClosedOutgoingRequestIsRetiredAndALostCreateStaysTracked(t *testing.T) {
+	w := newLifeWorld(t)
+	for _, step := range []string{"owner prepare", "check", "the next create's response is lost"} {
+		if err := w.event(step); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.event("propose"); err == nil {
+		t.Fatal("expected loss of the create response")
+	}
+	old, _ := w.load()
+	if old.PR != "" || old.PublishedHead == "" {
+		t.Fatalf("lost request receipt: %+v", old)
+	}
+	if err := w.event("new episode, another repository"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := w.r.pick(w.ctx, "failures", w.c.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	old, _ = w.load()
+	if old.PR == "" {
+		t.Fatal("open request was not recovered")
+	}
+	if err := w.event("a person closes the request"); err != nil {
+		t.Fatal(err)
+	}
+	if picked, _, _, err := w.r.pick(w.ctx, "failures", w.c.ID, false); err != nil || picked.ID != w.c.ID {
+		t.Fatalf("closed request blocked successor: %+v %v", picked, err)
+	}
+	if err := w.event("pass prepare"); err != nil {
+		t.Fatal(err)
+	}
+	next, _ := w.load()
+	log, err := w.st.CaseLog(w.ctx, w.c.ID)
+	if err != nil || next.Generation != old.Generation+1 || !logHas(log, ActionWithdrawn, old.PR) {
+		t.Fatalf("outgoing request lost: %v %+v", err, next)
+	}
+}
+
+func TestCheckedPackageCannotProposeAfterTheTargetChanges(t *testing.T) {
+	w := newLifeWorld(t)
+	for _, step := range []string{"owner prepare", "check", "new episode, another repository"} {
+		if err := w.event(step); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.event("propose"); !errors.Is(err, ErrRefused) || !strings.Contains(err.Error(), "earlier case episode") {
+		t.Fatalf("stale checked proposal: %v", err)
+	}
+	p, _ := w.load()
+	if p.PR != "" || p.PublishedHead != "" {
+		t.Fatalf("stale package published: %+v", p)
+	}
+}
+
+func TestPublicationRecoversOnlyTheJournaledPush(t *testing.T) {
+	w := newLifeWorld(t)
+	if err := w.event("owner prepare"); err != nil {
+		t.Fatal(err)
+	}
+	p, _ := w.load()
+	stop := errors.New("synthetic lost save")
+	w.s.Crash = func(point string) error {
+		if point == "publish: remote" {
+			return stop
+		}
+		return nil
+	}
+	if err := w.s.publish(w.ctx, &p, p.BaseCommit); !errors.Is(err, stop) {
+		t.Fatal(err)
+	}
+	saved, _ := w.load()
+	if saved.PendingHead != p.BaseCommit || saved.PublishedHead != "" {
+		t.Fatalf("interrupted push: %+v", saved)
+	}
+	w.s.Crash = nil
+	if err := w.s.publish(w.ctx, &saved, saved.BaseCommit); err != nil {
+		t.Fatal(err)
+	}
+	saved, _ = w.load()
+	if saved.PublishedHead != p.BaseCommit || saved.PendingHead != "" {
+		t.Fatalf("push reconciliation: %+v", saved)
+	}
+}
+
+func TestHumanMergeOfOutgoingOrdinaryProposalStartsMeasurement(t *testing.T) {
+	w := newLifeWorld(t)
+	for _, step := range []string{"owner prepare", "check", "propose", "new episode, another repository"} {
+		if err := w.event(step); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p, _ := w.load()
+	run(t, w.f.dir, "git", "--git-dir="+w.f.origin, "update-ref", "refs/heads/main", p.Head)
+	w.s.GH = script(t, w.f.dir, "gh-merged", `case "$1 $2" in
+"pr view") echo '{"state":"MERGED","headRefOid":"`+p.Head+`","baseRefName":"main","mergeCommit":{"oid":"`+p.Head+`"},"mergedAt":"`+p.Plan.At.UTC().Format(time.RFC3339Nano)+`"}';;
+*) exit 1;;
+esac`)
+	if _, _, _, err := w.r.pick(w.ctx, "failures", w.c.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := w.load()
+	c, err := w.st.CaseByID(w.ctx, w.c.ID)
+	if err != nil || got.State != Landed || got.Generation != p.Generation || len(got.Landed) == 0 || got.Landed[0] != p.Head || c.Status == store.CaseTesting {
+		t.Fatalf("human landing was not deployed for its original plan: %+v case=%s, err=%v", got, c.Status, err)
+	}
+}
+
+func TestAStagedReplacementFailsWithoutRemovingOrWithdrawingTheOutgoingPackage(t *testing.T) {
+	w := newLifeWorld(t)
+	if err := w.event("owner prepare"); err != nil {
+		t.Fatal(err)
+	}
+	old, _ := w.load()
+	if err := w.event("new episode, another repository"); err != nil {
+		t.Fatal(err)
+	}
+	// The fixture removes the synthetic mirror's object directory after reading its tip.
+	if err := w.event("a failed preparation"); err == nil {
+		t.Fatalf("preparation failure: %v", err)
+	}
+	live, _ := w.load()
+	if live.Generation != old.Generation || live.State != old.State {
+		t.Fatalf("failed preparation withdrew old package: %+v", live)
+	}
+	if _, err := os.Stat(filepath.Join(old.Host, ".git")); err != nil {
+		t.Fatal("outgoing host went away", err)
+	}
+	if _, err := os.Stat(w.s.transitionPath(w.c.ID)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("failed preparation committed a transition", err)
+	}
+	if err := w.event("pass prepare"); err != nil {
+		t.Fatal(err)
+	}
+}

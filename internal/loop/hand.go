@@ -138,6 +138,13 @@ func (s *Ship) reconcileHand(ctx context.Context, caseID string) (Package, error
 	if err != nil {
 		return p, err
 	}
+	return s.reconcileRequestLocked(ctx, c, p)
+}
+
+// The ordinary hand watcher and a target transition share the same merged-content
+// and deployment accounting. Their caller already holds the package lock.
+func (s *Ship) reconcileRequestLocked(ctx context.Context, c store.Case, p Package) (Package, error) {
+	caseID := c.ID
 	if c.Into != "" {
 		return p, nil
 	}

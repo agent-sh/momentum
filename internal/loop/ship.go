@@ -107,7 +107,8 @@ const MaxClosedProposals = 2
 // Package is a case's change: where it goes, what checks it, how it is measured and undone, and where it stands.
 type Package struct {
 	Case            string           `json:"case"`
-	Kind            string           `json:"kind"` // repo or config
+	Generation      uint64           `json:"generation,omitempty"` // permanent identity of this package within the case
+	Kind            string           `json:"kind"`                 // repo or config
 	Repo            string           `json:"repo,omitempty"`
 	Base            string           `json:"base,omitempty"`
 	Branch          string           `json:"branch,omitempty"`
@@ -117,6 +118,7 @@ type Package struct {
 	BaseCommit      string           `json:"base_commit"`         // immutable patch base
 	WorkBase        string           `json:"work_base,omitempty"` // the run clone's one commit, of BaseCommit's tree
 	PublishedHead   string           `json:"published_head,omitempty"`
+	PendingHead     string           `json:"pending_head,omitempty"` // a publication attempted under its saved lease
 	RefreshBase     bool             `json:"refresh_base,omitempty"`
 	State           string           `json:"state"`
 	Check           *Check           `json:"check,omitempty"`
@@ -374,8 +376,13 @@ func (s *Ship) now() time.Time {
 	return time.Now()
 }
 
-func (s *Ship) pkgDir(c string) string  { return filepath.Join(s.Dir, "packages", c) }
-func (s *Ship) workDir(c string) string { return filepath.Join(s.Dir, "work", c) }
+func (s *Ship) pkgDir(c string) string { return filepath.Join(s.Dir, "packages", c) }
+func (s *Ship) workDir(c string) string {
+	if p, ok, err := s.Load(c); err == nil && ok {
+		return s.packageWork(p)
+	}
+	return filepath.Join(s.Dir, "work", c)
+}
 
 // Load reads a case's package; ok is false when it has none.
 func (s *Ship) Load(caseID string) (Package, bool, error) {
@@ -406,11 +413,7 @@ func (s *Ship) save(p *Package) error {
 	if err != nil {
 		return err
 	}
-	tmp := filepath.Join(dir, ".package.json.new")
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, filepath.Join(dir, "package.json"))
+	return writeFileSafe(filepath.Join(dir, "package.json"), raw)
 }
 
 type shipCaseKey struct{}
@@ -501,6 +504,9 @@ func (s *Ship) prepare(ctx context.Context, caseID, repoDir string, tip *repoTip
 	if err != nil {
 		return Package{}, err
 	}
+	if p, pending, err := s.resumeReplacement(ctx, c); pending {
+		return p, err
+	}
 	old, had, err := s.Load(c.ID)
 	if err != nil {
 		return Package{}, err
@@ -529,7 +535,7 @@ func (s *Ship) prepare(ctx context.Context, caseID, repoDir string, tip *repoTip
 	} else if !prepare {
 		return old, refused("case %s has a package already (in %s)", c.ID, old.State)
 	}
-	host, work := filepath.Join(s.Dir, "host", c.ID), s.workDir(c.ID)
+	generation, branch, host, work := s.packageLayout(c.ID, old)
 	if err := s.authority(ctx, c.ID); err != nil {
 		return Package{}, err
 	}
@@ -556,16 +562,11 @@ func (s *Ship) prepare(ctx context.Context, caseID, repoDir string, tip *repoTip
 	if err := sameRepository(t.Repo, origin, *tip); err != nil {
 		return Package{}, err
 	}
-	branch := "momentum/" + c.ID
-	// A rolled-back package may still have a proposal branch after refused cleanup. Reading it is the one call of a
-	// preparation's that reaches the network, and it comes before anything is cloned or removed: one that cannot be
-	// made now holds the build for the pass and leaves the host clone as it was.
-	published, err := s.proposalHead(ctx, t.Repo, *tip, branch)
+	// The first publication may create only an absent ref. An existing ref is
+	// never evidence that this new package published it.
+	branch, err = s.freeProposalBranch(ctx, t.Repo, *tip, branch)
 	if err != nil {
 		return Package{}, err
-	}
-	if err := s.endProposalNotes(ctx, c.ID); err != nil {
-		s.logf("proposal notes of %s: %v", c.ID, err) // they end at the next read that goes through
 	}
 	for _, d := range []string{host, work} {
 		if err := os.MkdirAll(filepath.Dir(d), 0700); err != nil {
@@ -590,8 +591,8 @@ func (s *Ship) prepare(ctx context.Context, caseID, repoDir string, tip *repoTip
 	if _, err := s.git(ctx, host, "checkout", "--quiet", "-B", branch, base); err != nil {
 		return Package{}, err
 	}
-	p := Package{Case: c.ID, Kind: KindRepo, Repo: t.Repo, Base: defaultBranch, BaseCommit: base, Dir: t.Dir, Branch: branch,
-		Work: work, Host: host, State: Prepared, Created: s.now(), PublishedHead: published}
+	p := Package{Case: c.ID, Generation: generation, Episode: c.Episode, Kind: KindRepo, Repo: t.Repo, Base: defaultBranch, BaseCommit: base, Dir: t.Dir, Branch: branch,
+		Work: work, Host: host, State: Prepared, Created: s.now()}
 	if had && old.State == Withdrawn && old.Kind != KindConfig {
 		// a closed hand landing proposal counts toward the case's two; a configuration proposal's withdrawals count
 		// toward its own kind's (PrepareConfig)
@@ -606,16 +607,8 @@ func (s *Ship) prepare(ctx context.Context, caseID, repoDir string, tip *repoTip
 	}
 	// the old package, which ended (mayPrepare), is archived only once its replacement is ready: a preparation that
 	// fails keeps it, and what it counts (a withdrawn package's closed proposals)
-	if had {
-		if err := s.archive(old); err != nil {
-			return Package{}, err
-		}
-	}
-	if err := s.saveAuthorized(ctx, &p); err != nil {
-		return Package{}, err
-	}
 	release()
-	return p, s.Store.CaseNote(cleanedNote(ctx), c.ID, actionPrepared, note, s.Actor)
+	return s.commitPreparation(ctx, c, old, had, p, note)
 }
 
 // freshRunClone is used only before a run starts. No later host operation inspects this clone. It is a build tree
@@ -627,7 +620,7 @@ func (s *Ship) freshRunClone(ctx context.Context, p *Package) error {
 		return err
 	}
 	if _, err := os.Lstat(filepath.Dir(p.Work)); errors.Is(err, fs.ErrNotExist) {
-		p.Work = s.workDir(p.Case)
+		p.Work = s.packageWork(*p)
 		if err := os.MkdirAll(filepath.Dir(p.Work), 0o700); err != nil {
 			return err
 		}
@@ -970,6 +963,9 @@ func (s *Ship) Propose(ctx context.Context, caseID string, pr Proposal, patch ..
 	if !ok || p.State != Checked || p.Check == nil {
 		return p, refused("case %s has no checked package: a change is proposed only after its check passed", caseID)
 	}
+	if err := s.currentProposal(ctx, c, p); err != nil {
+		return p, err
+	}
 	tree, paths, err := s.applyPatch(ctx, p, patch)
 	if err != nil {
 		return p, err
@@ -1108,6 +1104,11 @@ func (s *Ship) Propose(ctx context.Context, caseID string, pr Proposal, patch ..
 	if _, err := s.Gate.Repository(ctx, p.Dir); err != nil {
 		return p, err
 	}
+	if current, err := s.working(ctx, p.Case); err != nil {
+		return p, err
+	} else if err := s.currentProposal(ctx, current, p); err != nil {
+		return p, err
+	}
 	if err := s.publish(ctx, &p, p.Head); err != nil {
 		return p, err
 	}
@@ -1139,6 +1140,26 @@ func (s *Ship) Propose(ctx context.Context, caseID string, pr Proposal, patch ..
 		labels = []string{"--label", HandLabel}
 	}
 	edits := addLabels(labels)
+	if p.PR != "" && len(p.Hand) == 0 {
+		raw, err := s.gh(ctx, p.Host, "pr", "view", p.PR, "--repo", p.Repo, "--json", "labels")
+		if err != nil {
+			return p, err
+		}
+		var existing struct {
+			Labels []struct {
+				Name string `json:"name"`
+			} `json:"labels"`
+		}
+		if err := json.Unmarshal([]byte(raw), &existing); err != nil {
+			return p, err
+		}
+		for _, label := range existing.Labels {
+			if label.Name == HandLabel {
+				edits = append(edits, "--remove-label", HandLabel)
+				break
+			}
+		}
+	}
 	if p.PR == "" {
 		if err := s.saveAuthorized(ctx, &p); err != nil {
 			return p, err

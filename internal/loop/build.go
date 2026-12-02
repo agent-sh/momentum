@@ -150,6 +150,15 @@ func (s *Ship) prepareBuild(ctx context.Context, c store.Case, kind, source stri
 		return p, "", err
 	}
 	place := source
+	if had {
+		if err := s.recoverTransition(ctx, c); err != nil {
+			return p, place, err
+		}
+		p, had, err = s.Load(c.ID)
+		if err != nil {
+			return p, place, err
+		}
+	}
 	if kind == KindRepo {
 		t, err := s.Gate.Repository(ctx, source)
 		if err != nil {
@@ -160,6 +169,10 @@ func (s *Ship) prepareBuild(ctx context.Context, c store.Case, kind, source stri
 			// the same checkout, which the gate now names as another repository: no new package rests on that
 			return p, place, refused("the case's repository changed after preparation")
 		}
+	}
+	if had && p.Kind == KindRepo && samePlace(p, kind, place) && oldEpisode(c, p) && (p.PR != "" || p.PublishedHead != "" || p.PendingHead != "") {
+		p, err = s.continueRepository(ctx, c, p)
+		return p, place, err
 	}
 	if prepare, err := mayPrepare(c, p, had, kind, place, false); err != nil || !prepare {
 		return p, place, err
@@ -188,7 +201,7 @@ func unfinished(p Package) bool {
 }
 
 // ended says a package's change has ended (rolled back, kept, or withdrawn): a new package may take its place, and
-// archives it. A package that has not ended is never replaced.
+// archives it. Changes still landing, measuring or rolling back keep their receipt.
 func ended(p Package) bool {
 	return p.State == RolledBack || p.State == Kept || p.State == Withdrawn
 }
@@ -205,9 +218,8 @@ func samePlace(p Package, kind, place string) bool {
 }
 
 // mayPrepare says whether a case's package (old, had) lets a new package of kind at place be prepared: there is none,
-// or it ended. A package that has not ended is never replaced: one of the same place keeps working (a comeback
-// continues it, as the build of the same episode does; the owner's prepare refuses, as there is one), and one of
-// another place holds the case until it ends (unfinishedHold).
+// or it ended. A changed target can be staged while the preceding package still exists.
+// Retirement checks its outward state before switching. An active landing or rollback retains its package.
 func mayPrepare(c store.Case, old Package, had bool, kind, place string, owner bool) (bool, error) {
 	switch {
 	case !had:
@@ -218,8 +230,12 @@ func mayPrepare(c store.Case, old Package, had bool, kind, place string, owner b
 		return true, nil
 	case old.State == Landing || old.State == Landed:
 		return false, refused("case %s's change for %s is %s: its measurement ends it, or momentum ship rollback %s", c.ID, placeName(old), old.State, c.ID)
+	case old.State == RollingBack:
+		return false, refused("case %s's rollback must finish before another package starts", c.ID)
 	case !samePlace(old, kind, place):
-		return false, &shipHold{err: refused("%s", unfinishedHold(c, old, kind, place))}
+		return true, nil
+	case oldEpisode(c, old) && (old.Kind == KindConfig || old.PR == "" && old.PublishedHead == "" && old.PendingHead == ""):
+		return true, nil
 	case owner:
 		return false, refused("case %s has a package already (in %s)", c.ID, old.State)
 	}
@@ -562,7 +578,7 @@ func (s *Ship) returnWork(ctx context.Context, caseID, runDir string) (stays boo
 	if !had || p.Work == "" || !within(runDir, p.Work) {
 		return false, nil
 	}
-	work, named := s.workDir(caseID), p.Work
+	work, named := s.packageWork(p), p.Work
 	if _, err := os.Lstat(named); errors.Is(err, fs.ErrNotExist) {
 		// no tree is in runDir: an earlier move put it in the work directory and could not save the package, which then
 		// is all that is left to do, or it is gone (the next build makes it again, freshRunClone)

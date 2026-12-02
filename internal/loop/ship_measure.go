@@ -37,7 +37,7 @@ func (s *Ship) archive(p Package) error {
 		return err
 	}
 	if err == nil {
-		if err := os.WriteFile(filepath.Join(past, "package.json"), raw, 0o600); err != nil {
+		if err := writeFileSafe(filepath.Join(past, "package.json"), raw); err != nil {
 			return err
 		}
 	}
@@ -50,7 +50,13 @@ func (s *Ship) archive(p Package) error {
 }
 
 // archiveName is the directory a package's archive takes under past/: its making, in UTC, to the nanosecond.
-func archiveName(p Package) string { return p.Created.UTC().Format("20060102T150405.000000000Z") }
+func archiveName(p Package) string {
+	name := p.Created.UTC().Format("20060102T150405.000000000Z")
+	if p.Generation != 0 {
+		return fmt.Sprintf("%s-p%d", name, p.Generation)
+	}
+	return name
+}
 
 // installedReadable confines a build report's host path to the admitted read directories.
 func (s *Ship) installedReadable(installed string) error {

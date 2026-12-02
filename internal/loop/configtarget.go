@@ -638,6 +638,9 @@ func (s *Ship) PrepareConfig(ctx context.Context, caseID, target, copied string)
 	if err != nil {
 		return Package{}, err
 	}
+	if p, pending, err := s.resumeReplacement(ctx, c); pending {
+		return p, err
+	}
 	old, had, err := s.Load(c.ID)
 	if err != nil {
 		return Package{}, err
@@ -657,7 +660,7 @@ func (s *Ship) PrepareConfig(ctx context.Context, caseID, target, copied string)
 	if copied != "" && copied != base.SHA256 {
 		return Package{}, &shipHold{err: refused("%s changed since the run's configuration copy was made: the run did not read the file it would change", d.name)}
 	}
-	host, work := filepath.Join(s.Dir, "host", c.ID), s.workDir(c.ID)
+	generation, branch, host, work := s.packageLayout(c.ID, old)
 	for _, dir := range []string{host, work} {
 		if err := os.MkdirAll(filepath.Dir(dir), 0o700); err != nil {
 			return Package{}, err
@@ -666,14 +669,13 @@ func (s *Ship) PrepareConfig(ctx context.Context, caseID, target, copied string)
 			return Package{}, err
 		}
 	}
-	branch := "momentum/" + c.ID
 	if err := os.Mkdir(host, 0o700); err != nil {
 		return Package{}, err
 	}
 	if _, err := hostGit(ctx, host, nil, "init", "--quiet", "--template=", "-b", branch); err != nil {
 		return Package{}, err
 	}
-	p := Package{Case: c.ID, Kind: KindConfig, Target: d.name, TargetBase: base.SHA256, Branch: branch, Work: work, Host: host,
+	p := Package{Case: c.ID, Generation: generation, Kind: KindConfig, Target: d.name, TargetBase: base.SHA256, Branch: branch, Work: work, Host: host,
 		State: Prepared, Created: s.now(), Episode: c.Episode}
 	if had && old.State == Withdrawn && old.Kind == KindConfig && old.Episode == c.Episode {
 		// within an episode the withdrawals after the first count toward the case's two closed proposals
@@ -686,15 +688,7 @@ func (s *Ship) PrepareConfig(ctx context.Context, caseID, target, copied string)
 		return Package{}, err
 	}
 	// the old package, which ended (mayPrepare), is archived only once its replacement is ready, as Prepare does
-	if had {
-		if err := s.archive(old); err != nil {
-			return Package{}, err
-		}
-	}
-	if err := s.saveAuthorized(ctx, &p); err != nil {
-		return Package{}, err
-	}
-	return p, s.Store.CaseNote(cleanedNote(ctx), c.ID, "prepared", fmt.Sprintf("configuration %s at %.12s", p.Target, p.BaseCommit), s.Actor)
+	return s.commitPreparation(ctx, c, old, had, p, fmt.Sprintf("configuration %s at %.12s", p.Target, p.BaseCommit))
 }
 
 // writeFileSafe writes one of a proposal's files (its patch, record or review) whole or not at all: a new file beside

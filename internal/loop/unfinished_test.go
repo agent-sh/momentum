@@ -16,7 +16,7 @@ import (
 // A case whose package has not ended holds at selection while its investigation names another place, with a reason
 // that reads nothing: no pass reads the package's request, a gh outage changes nothing, and the hold is one held line
 // and one note however many passes see it. The package stays as it was.
-func TestAPackageOfAnotherPlaceHoldsItsCaseWithoutAGhRead(t *testing.T) {
+func TestAnOpenRequestHoldsWithoutMutationsAndDrySelectionReadsNothing(t *testing.T) {
 	for _, next := range []string{"new episode, another repository", "new episode, a configuration file"} {
 		t.Run(next, func(t *testing.T) {
 			w := newLifeWorld(t)
@@ -26,6 +26,11 @@ func TestAPackageOfAnotherPlaceHoldsItsCaseWithoutAGhRead(t *testing.T) {
 			old, _ := w.load()
 			calls := filepath.Join(w.ghState, "calls")
 			before, _ := os.ReadFile(calls)
+			w.step("dry pass", 0)
+			dryCalls, _ := os.ReadFile(calls)
+			if !bytes.Equal(before, dryCalls) {
+				t.Fatal("dry selection inspected the remote request")
+			}
 			for _, e := range []string{"pass", "gh fails", "pass", "pass", "gh works", "pass"} {
 				w.step(e, 0)
 			}
@@ -50,7 +55,7 @@ func TestAPackageOfAnotherPlaceHoldsItsCaseWithoutAGhRead(t *testing.T) {
 			if !strings.HasPrefix(why, unfinishedPrefix+old.Repo+" must end first") || !strings.Contains(why, "momentum ship withdraw --case "+w.c.ID) {
 				t.Fatalf("the hold: %q", why)
 			}
-			if held != 1 || holdNotes != 1 || !bytes.Equal(before, after) {
+			if held != 1 || holdNotes != 1 || bytes.Contains(after[len(before):], []byte("pr close")) {
 				t.Fatalf("%d held lines and %d hold notes; the passes called gh: %q", held, holdNotes, after[len(before):])
 			}
 			if !p.Created.Equal(old.Created) || p.State != old.State || p.PR != old.PR {

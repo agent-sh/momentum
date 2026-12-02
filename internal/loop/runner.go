@@ -918,6 +918,40 @@ func (r *Runner) candidates(ctx context.Context, family, only string, dry bool) 
 				passed = append(passed, c.ID+" has no ship tool")
 				continue
 			}
+			if !dry {
+				if err := r.Ship.recoverTransition(ctx, c); err != nil {
+					why := unfinishedPrefix + "awaits reconciliation before its next package"
+					if err := r.markHold(ctx, c, why, false); err != nil {
+						return nil, "", err
+					}
+					passed = append(passed, c.ID+" held: "+why)
+					continue
+				}
+			}
+			moved := false
+			if p, ok, readErr := r.Ship.Load(c.ID); ok && readErr == nil {
+				var hold string
+				moved, hold, err = r.movedPackage(ctx, c, p, dry)
+				if err != nil {
+					passed = append(passed, c.ID+" cannot read its current fix target")
+					continue
+				}
+				if (moved || hold != "") && !dry {
+					if r.handUnread == nil {
+						r.handUnread = map[string]bool{}
+					}
+					r.handUnread[c.ID] = true // a live request for an outgoing target has no new build or review
+				}
+				if hold != "" {
+					if !dry {
+						if err := r.markHold(ctx, c, hold, false); err != nil {
+							return nil, "", err
+						}
+					}
+					passed = append(passed, c.ID+" held: "+hold)
+					continue
+				}
+			}
 			if p, ok, err := r.Ship.Load(c.ID); dry && err == nil && ok && p.State == Withdrawn && p.PR != "" {
 				// as a live pass would: it finishes the withdrawal and builds nothing
 				passed = append(passed, c.ID+"'s hand landing withdrawal finishes")
@@ -974,7 +1008,7 @@ func (r *Runner) candidates(ctx context.Context, family, only string, dry bool) 
 				if dry {
 					settled = &p
 				}
-				if why := configPassed(p); why != "" {
+				if why := configPassed(p); why != "" && !moved {
 					r.placeHeld(ctx, c, p, dry, &passed)
 					passed = append(passed, c.ID+why)
 					continue
@@ -1015,18 +1049,18 @@ func (r *Runner) candidates(ctx context.Context, family, only string, dry bool) 
 				}
 				passed = append(passed, c.ID+" has landed; deployment precedes more work")
 				continue
-			} else if ok && proposalsUsed(p) {
+			} else if ok && !moved && proposalsUsed(p) {
 				passed = append(passed, c.ID+" used its proposals")
 				r.liftHold(ctx, c, dry)
 				continue
-			} else if ok && roundsUsed(p) {
+			} else if ok && !moved && roundsUsed(p) {
 				passed = append(passed, c.ID+" used its review rounds")
 				r.liftHold(ctx, c, dry)
 				continue
-			} else if ok && (p.State == Proposed || p.State == Landing) {
+			} else if ok && !moved && (p.State == Proposed || p.State == Landing) {
 				r.placeHeld(ctx, c, p, dry, &passed)
 				continue // its review or its landing comes next (reviews)
-			} else if ok && p.State != Withdrawn && !p.ProposalAt.IsZero() && p.Plan != nil {
+			} else if ok && !moved && p.State != Withdrawn && !p.ProposalAt.IsZero() && p.Plan != nil {
 				// a change its replay judges proposes with no count (replayPlan), so a counted plan's wait from before is
 				// not its own; a case log that cannot be read leaves the wait to decide
 				if judged, _ := r.Ship.replayJudges(ctx, c, p); !judged {

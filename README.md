@@ -294,7 +294,7 @@ momentum ship withdraw --case ID --why TEXT
 momentum loop lesson --case ID --text TEXT
 ```
 
-A package that has not ended is never replaced. When a case's fix moves to another repository or file, the case waits until its old change ends: `ship withdraw` ends it once no pull request of it is open, and the next pass prepares the fix where the investigation names it.
+When an investigation moves a fix to another repository or configuration file, the loop stages a new package with its own trees and branch. It archives the outgoing package and resolves its filed advice before switching. An open pull request stays with the outgoing package until a person closes or lands it. A lost response to creating a pull request is reconciled from its branch. A person’s landing starts measurement. A dry pass reads only local state.
 
 Agent runs return reports. The host calls the ship tool's methods. Patch validation, export, publication leases, landing and rollback are specified in [The ship tool](SPEC.md#the-ship-tool).
 

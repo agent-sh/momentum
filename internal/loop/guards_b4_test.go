@@ -315,7 +315,7 @@ func TestBinaryPatchDeclarationsAndDeltaTargetsAreBounded(t *testing.T) {
 	}
 }
 
-func TestPrepareLeasesAProposalBranchLeftAfterRollback(t *testing.T) {
+func TestPrepareLeavesAProposalBranchLeftAfterRollback(t *testing.T) {
 	fakeManager(t)
 	s, f, c, p := b4Reviewed(t)
 	before := originHead(t, f, "main")
@@ -334,11 +334,15 @@ func TestPrepareLeasesAProposalBranchLeftAfterRollback(t *testing.T) {
 		t.Fatal(err)
 	}
 	next, err := s.Prepare(context.Background(), c.ID, f.main)
-	if err != nil || next.PublishedHead != originHead(t, f, p.Branch) {
-		t.Fatalf("replacement lost the remote branch lease: %s %v", next.PublishedHead, err)
+	oldHead := originHead(t, f, p.Branch)
+	if err != nil || next.PublishedHead != "" || next.Branch == p.Branch {
+		t.Fatalf("replacement adopted the outgoing branch: %s %v", next.PublishedHead, err)
 	}
 	if err := s.publish(context.Background(), &next, next.BaseCommit); err != nil {
-		t.Fatal("replacement cannot update the leftover branch", err)
+		t.Fatal("replacement cannot create its own branch", err)
+	}
+	if got := originHead(t, f, p.Branch); got != oldHead {
+		t.Fatalf("outgoing branch moved to %s", got)
 	}
 }
 

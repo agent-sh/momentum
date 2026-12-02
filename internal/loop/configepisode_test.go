@@ -76,7 +76,7 @@ func TestARepositoryPackageHoldsACaseWhoseFixMovedToAFile(t *testing.T) {
 
 // A configuration package left unfinished holds its case once the case names a repository; the owner's withdrawal
 // ends it, and the next build prepares the repository's package.
-func TestAConfigurationPackageHoldsACaseWhoseFixMovedToARepository(t *testing.T) {
+func TestAConfigurationPackageIsReplacedWhenItsFixMovesToARepository(t *testing.T) {
 	ctx := context.Background()
 	r, c, f := buildCase(t)
 	stale := Package{Case: c.ID, Kind: KindConfig, Target: ruleTarget, State: Prepared, Episode: c.Episode, Created: time.Now()}
@@ -84,15 +84,8 @@ func TestAConfigurationPackageHoldsACaseWhoseFixMovedToARepository(t *testing.T)
 		t.Fatal(err)
 	}
 	newPass(t, r)
-	if _, err := r.prepareRun(ctx, c, c.Family, StepBuild); !held(err) || !strings.Contains(err.Error(), "must end first") {
-		t.Fatalf("the build after the case named a repository: %v", err)
-	}
-	if _, err := r.Ship.Withdraw(ctx, c.ID, "its fix is a repository's change now"); err != nil {
-		t.Fatal(err)
-	}
-	newPass(t, r)
 	if _, err := r.prepareRun(ctx, c, c.Family, StepBuild); err != nil {
-		t.Fatalf("the build after the withdrawal: %v", err)
+		t.Fatalf("the build after the case named a repository: %v", err)
 	}
 	if p, _, _ := r.Ship.Load(c.ID); p.Kind != KindRepo || p.Dir != f.main {
 		t.Fatalf("the package: %+v", p)
@@ -101,7 +94,7 @@ func TestAConfigurationPackageHoldsACaseWhoseFixMovedToARepository(t *testing.T)
 
 // A repository package left unfinished holds its case once the case's new episode names another repository; the
 // owner's withdrawal ends it, and the next build prepares the other repository's package.
-func TestARepositoryPackageHoldsACaseWhoseFixMovedToAnotherRepository(t *testing.T) {
+func TestARepositoryPackageIsReplacedWhenTheFixMovesToAnotherRepository(t *testing.T) {
 	ctx := context.Background()
 	r, c, f := buildCase(t)
 	newPass(t, r)
@@ -123,14 +116,11 @@ func TestARepositoryPackageHoldsACaseWhoseFixMovedToAnotherRepository(t *testing
 	}
 	back := comeBack(t, r.Store, c, "other", "")
 	newPass(t, r)
-	if _, _, why, _ := r.pick(ctx, c.Family, c.ID, false); !strings.Contains(why, "must end first") {
+	if picked, step, why, err := r.pick(ctx, c.Family, c.ID, false); err != nil || picked.ID != c.ID || step != StepBuild {
 		t.Fatalf("the selection of the case back on another repository: %q", why)
 	}
 	if p, _, _ := r.Ship.Load(c.ID); !p.Created.Equal(first.Created) {
 		t.Fatalf("the unfinished package gave way: %+v", p)
-	}
-	if _, err := r.Ship.Withdraw(ctx, c.ID, "its fix is in another repository"); err != nil {
-		t.Fatal(err)
 	}
 	newPass(t, r)
 	if _, err := r.prepareRun(ctx, back, back.Family, StepBuild); err != nil {

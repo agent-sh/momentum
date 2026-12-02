@@ -272,11 +272,9 @@ type retireRow struct {
 	pr, filed         bool
 }
 
-// A package that has not ended is never replaced: a preparation for the same place refuses, as there is one (the
-// pass's build keeps working it), and one for another repository, kind or file holds the case with a reason that reads
-// nothing and names what ends the package; nothing closes its request, archives it or resolves its note. A package
-// that ended (withdrawn or rolled back) gives way: the new package archives it with what it kept beside its record.
-func TestAPackageThatHasNotEndedIsNeverReplaced(t *testing.T) {
+// Exercise each outgoing state, changing repository, kind or file and starting a new episode.
+// Open requests retain their package. Every successor archives the outgoing state and ends its note.
+func TestReplacementPreservesOpenRequestsAndRetiresOtherTargets(t *testing.T) {
 	const otherTarget = ".config/agents/zz-other.md"
 	const pr = "https://github.com/agent-sh/fake/pull/7"
 	rows := []retireRow{
@@ -369,7 +367,7 @@ func TestAPackageThatHasNotEndedIsNeverReplaced(t *testing.T) {
 				}
 				past := filepath.Join(s.pkgDir(c.ID), "past", archiveName(p))
 				_, archived := os.Stat(filepath.Join(past, "package.json"))
-				if !ended(p) {
+				if !ended(p) && (row.pr || same && trig != "new episode") {
 					want := "must end first"
 					if same {
 						want = "a package already"
@@ -383,8 +381,8 @@ func TestAPackageThatHasNotEndedIsNeverReplaced(t *testing.T) {
 					if !got.Created.Equal(p.Created) || got.State != row.state || got.PR != p.PR || !got.Filed.Equal(p.Filed) || archived == nil {
 						t.Fatalf("the package that has not ended: %+v, archived %v", got, archived == nil)
 					}
-					if len(calls) > 0 {
-						t.Fatalf("the preparation called gh: %s", calls)
+					if strings.Contains(string(calls), "pr close") || strings.Contains(string(calls), "--delete-branch") {
+						t.Fatalf("the preparation mutated the outgoing request: %s", calls)
 					}
 					if row.filed && !standing {
 						t.Fatal("the filed proposal lost its note")
@@ -396,6 +394,9 @@ func TestAPackageThatHasNotEndedIsNeverReplaced(t *testing.T) {
 				}
 				if got.State != Prepared || got.Created.Equal(p.Created) {
 					t.Fatalf("no new package: %+v", got)
+				}
+				if got.Generation != p.Generation+1 || got.Host == p.Host || got.Branch == p.Branch || standing {
+					t.Fatalf("replacement still shares its generation, resources or filing with the outgoing package: %+v", got)
 				}
 				for _, name := range []string{"package.json", "change.patch", "check.json"} {
 					if _, err := os.Stat(filepath.Join(past, name)); err != nil {

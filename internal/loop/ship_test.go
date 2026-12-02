@@ -927,7 +927,7 @@ func TestAPackagePreparedAgainLeavesNoOldTreeBehind(t *testing.T) {
 	second := filepath.Join(f.dir, "second")
 	run(t, f.dir, "git", "clone", "-q", f.origin, second)
 	q, err := s.Prepare(ctx, c.ID, second)
-	if err != nil || q.Dir != second || q.Work != p.Work {
+	if err != nil || q.Dir != second || q.Work == p.Work || q.Host == p.Host {
 		t.Fatalf("prepared again in another checkout: %+v %v", q, err)
 	}
 	if list := run(t, f.main, "git", "worktree", "list", "--porcelain"); strings.Contains(list, p.Work) {
