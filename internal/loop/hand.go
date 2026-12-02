@@ -434,8 +434,13 @@ func (s *Ship) landedByContent(ctx context.Context, p Package, requestHead strin
 	if n := prNumber(p.PR); commitRe.MatchString(requestHead) && requestHead != ours && n != "" {
 		// a person's own version of the request, which they may have pushed instead
 		if _, err := s.git(ctx, p.Host, "cat-file", "-e", requestHead+"^{commit}"); err != nil {
-			if _, err = s.git(ctx, p.Host, "fetch", "--quiet", "origin", "refs/pull/"+n+"/head"); err != nil {
-				return "", time.Time{}, false, err
+			if _, pullErr := s.git(ctx, p.Host, "fetch", "--quiet", "origin", "refs/pull/"+n+"/head"); pullErr != nil {
+				// A closed request need not expose a pull ref. Its recorded commit can
+				// still be fetched from the package's named branch. Verify the requested
+				// object below: a different branch tip never substitutes for it.
+				if _, branchErr := s.git(ctx, p.Host, "fetch", "--quiet", "origin", "refs/heads/"+p.Branch); branchErr != nil {
+					return "", time.Time{}, false, errors.Join(pullErr, branchErr)
+				}
 			}
 			if _, err = s.git(ctx, p.Host, "cat-file", "-e", requestHead+"^{commit}"); err != nil {
 				return "", time.Time{}, false, err

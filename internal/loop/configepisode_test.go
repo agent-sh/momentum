@@ -42,10 +42,9 @@ func comeBack(t *testing.T, st *store.Store, c store.Case, repo, config string) 
 	return back
 }
 
-// A repository package left unfinished holds its case once the case's new episode names a configuration file: no
-// build, and the package as it was. The owner's withdrawal ends it, and the next build prepares the configuration
-// package, with no review of the old episode.
-func TestARepositoryPackageHoldsACaseWhoseFixMovedToAFile(t *testing.T) {
+// A local commit and review have no publication receipt. The next episode can build
+// its configuration fix directly, with a fresh review and the previous package archived.
+func TestAnUnpublishedRepositoryRevisionMovesToAConfigurationFile(t *testing.T) {
 	ctx := context.Background()
 	r, c, _, p := proposedConfigCase(t)
 	p.Kind, p.State, p.Target, p.TargetBase, p.Repo, p.Dir = KindRepo, Revising, "", "", "agent-sh/fake", t.TempDir()
@@ -54,23 +53,14 @@ func TestARepositoryPackageHoldsACaseWhoseFixMovedToAFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	back := comeBack(t, r.Store, c, "", ruleTarget)
-	_, _, why, err := r.pick(ctx, "failures", c.ID, false)
-	if err != nil || !strings.Contains(why, unfinishedPrefix+"agent-sh/fake must end first") {
+	picked, step, why, err := r.pick(ctx, "failures", c.ID, false)
+	if err != nil || picked.ID != c.ID || step != StepBuild {
 		t.Fatalf("the selection of the case back on a file: %q %v", why, err)
 	}
 	run := store.LoopRun{ID: "fixture-build-back", Case: c.ID, Dir: filepath.Join(r.Dir, "runs", "fixture-build-back"), CaseEpisode: back.Episode}
-	if _, err := r.buildPackage(ctx, back, run); !held(err) {
-		t.Fatalf("the build of the case back on a file: %v", err)
-	}
-	if got := loadPackage(t, r.Ship, c.ID); !got.Created.Equal(p.Created) || got.State != Revising {
-		t.Fatalf("the unfinished package changed: %+v", got)
-	}
-	if _, err := r.Ship.Withdraw(ctx, c.ID, "its fix is a configuration file now"); err != nil {
-		t.Fatal(err)
-	}
 	fresh, err := r.buildPackage(ctx, back, run)
-	if err != nil || fresh.Kind != KindConfig || fresh.State != Prepared || fresh.Target != ruleTarget || len(fresh.Reviews) != 0 || fresh.Episode != back.Episode {
-		t.Fatalf("the build after the withdrawal: %+v %v", fresh, err)
+	if err != nil || fresh.Kind != KindConfig || fresh.State != Prepared || fresh.Target != ruleTarget || len(fresh.Reviews) != 0 || fresh.Episode != back.Episode || fresh.Generation != p.Generation+1 {
+		t.Fatalf("the replacement configuration build: %+v %v", fresh, err)
 	}
 }
 
