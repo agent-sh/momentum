@@ -222,6 +222,12 @@ func TestAFailureIsKeyedByItsOriginAndWords(t *testing.T) {
 		{"claude", "mcp__agent-chrome-bridge__chrome_navigate", "No tab with id: 123456789.", ""},
 		{"claude", "mcp__agent-chrome-bridge__chrome_close_tab", "Error: No tab with id: 123456789.", ""},
 		{"claude", "mcp__agent-chrome-bridge__chrome_new_tab", "Chrome bridge extension is not connected", "mcp:agent-chrome-bridge:chrome bridge extension is not connected"},
+		// Hermes' terminal redirecting a foreground '&' to background=true is no failure, whole or cut by the store;
+		// its other errors still are
+		{"hermes", "terminal", `{"output": "", "exit_code": -1, "error": "Foreground command uses '&' backgrounding. Re-send WITHOUT the '&' as terminal(command=\"<cmd>\", background=true) — add notify_on_complete=true for bounded jobs — then run health checks and tests in follow-up terminal calls.", "status": "error"}`, ""},
+		{"hermes", "terminal", `{"output": "", "exit_code": -1, "error": "Foreground command uses '&' backgrounding. Re-send WITHOUT the '&' as terminal(command=\"<cmd>\", background=true) — add notify_on_co`, ""},
+		{"hermes", "terminal", `{"output": "", "exit_code": -1, "error": "Foreground command uses '&' backgrounding and more words", "status": "error"}`,
+			"tool:terminal:foreground command uses Q backgrounding and more words"},
 		// the REPL's bare ShellError is no failure of its own: the inner Bash call it rethrows keeps its key; a ShellError
 		// with words of its own still is one
 		{"claude", "REPL", "ShellError: Command failed with exit code 128:", ""},
