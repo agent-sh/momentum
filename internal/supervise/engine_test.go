@@ -94,6 +94,10 @@ func TestPromiseWaitsForTheExactLivePeer(t *testing.T) {
 		{"service", "worker", "leader", "I'll continue once CI confirms.", false},
 		{"prefix only", "parser", "leader", "I'll continue when parser fix replies.", false},
 		{"historical wait and independent step", "worker", "leader", "I was waiting for worker's reply. I'll start the independent build now.", false},
+		{"past wait in the same sentence", "worker", "leader", "I was waiting for worker's reply, but I'll start the independent build now.", false},
+		{"negated wait in the same sentence", "worker", "leader", "I'm not waiting for worker's reply, so I'll start the independent build now.", false},
+		{"parallel work", "worker", "leader", "I'll start the independent build now while waiting for worker's reply.", false},
+		{"current wait and next independent action", "worker", "leader", "I'm waiting for worker's reply, but I'll start the independent build now.", false},
 		{"current wait and independent step", "worker", "leader", "Waiting for worker's reply. I'll start the independent build now.", false},
 		{"current wait and dependent next step", "worker", "leader", "Waiting for worker's reply. Then I'll resume the build.", true},
 	} {

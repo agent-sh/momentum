@@ -232,9 +232,10 @@ func CutShort(words string) bool { return reCutShort.MatchString(words) }
 
 // Read the literal text between the wait and the reply. Session names can include
 // spaces, punctuation and non-ASCII letters. Only a name on the live scan counts.
-var peerWaitPattern = regexp.MustCompile(`(?i)\b(?:waiting (?:for|on) (.+?)(?:['’]s (?:answer|reply|message)| to (?:answer|reply|respond))|(?:when|once|after) (.+?) (?:says|replies|answers|responds|confirms))\b`)
+var peerWaitPattern = regexp.MustCompile(`(?i)(?:^(?:(?:i['’]m|i am|we['’]re|we are) )?(?:still )?waiting (?:for|on) (.+?)(?:['’]s (?:answer|reply|message)| to (?:answer|reply|respond))|\b(?:when|once|after) (.+?) (?:says|replies|answers|responds|confirms))\b`)
 var currentPeerWait = regexp.MustCompile(`(?i)^(?:(?:i['’]m|i am|we['’]re|we are) )?(?:still )?waiting (?:for|on) `)
 var linkedPeerStep = regexp.MustCompile(`(?i)^(?:then\b|after (?:that|the reply|the answer)\b|once (?:it|they) (?:arrives?|repl(?:y|ies)|responds?)\b)`)
+var independentPeerStep = regexp.MustCompile(`(?i)\b(?:but|meanwhile|in the meantime|so)\s+(?:i['’]ll|i will|i['’]m|i am|we['’]ll|we will)\b`)
 
 func waitsForPeer(words string, names map[string][]string, key string) bool {
 	quote := Promise(words)
@@ -242,6 +243,9 @@ func waitsForPeer(words string, names map[string][]string, key string) bool {
 		return false
 	}
 	wait := quote
+	if split := independentPeerStep.FindStringIndex(quote); split != nil {
+		wait = quote[split[0]:]
+	}
 	// A separate wait qualifies the promised step only when it is current and
 	// the promise explicitly follows it. An earlier wait does not block new work.
 	if linkedPeerStep.MatchString(quote) {
