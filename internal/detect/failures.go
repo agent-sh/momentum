@@ -1233,6 +1233,11 @@ var notRunningRe = regexp.MustCompile(`^(?:<tool_use_error>)?Task \S+ is not run
 // closedTabRe is agent-chrome-bridge's answer to a call on a tab that closed before the agent used its id again.
 var closedTabRe = regexp.MustCompile(`^(?:Error: )?No tab with id: \d+\b`)
 
+// hermesBgRe is Hermes' terminal tool refusing, before it runs anything, a foreground command that backgrounds a
+// job with a shell '&': its words tell the agent to re-send the command as terminal(background=true). Its other
+// errors, and its refusal of a nohup/setsid/disown wrapper, are none.
+var hermesBgRe = regexp.MustCompile(`^Foreground command uses '&' backgrounding\b.*?Re-send`)
+
 // replShellRe is the bare record Claude Code writes for a REPL script whose $ shell call exited nonzero: the exit
 // code and nothing else. A ShellError that carries the command's output or the script's report is none.
 var replShellRe = regexp.MustCompile(`^ShellError: Command failed with exit code \d+:?\s*$`)
@@ -1271,7 +1276,9 @@ var replRunningRe = regexp.MustCompile(`^(?:<tool_use_error>)?ShellError: \[stil
 // toolKey keys a tool's error by its origin and words. A quota that ran out (quotaRe) has no key: it renews by
 // itself and is no fault of the tool, so its case would hold evidence nobody can act on. Nor has a stop of a task
 // that is not running (notRunningRe): what the stop wanted already holds. Nor has agent-chrome-bridge's call on a
-// tab that already closed (closedTabRe): the tab is gone and the bridge said so. A fetch that got no response
+// tab that already closed (closedTabRe): the tab is gone and the bridge said so. Nor has Hermes' terminal refusing
+// a foreground command with a shell '&' (hermesBgRe): it redirects the command to terminal(background=true) before
+// anything runs, and the agent follows it on its next call, so the tool did not fail. A fetch that got no response
 // (unansweredHost) is keyed host:TOOL by its URL's host: its words, the URL masked, are the same for every site. A
 // fetch the site answered with an error status (answeredRe) is no failure for a 404 or a 410, a URL that is not
 // there, since the tool worked; any other status is keyed host:TOOL by the status and the host of the URL its words
@@ -1287,6 +1294,9 @@ func toolKey(tool, origin, msg, call string) (FailureKey, bool) {
 		return FailureKey{}, false
 	}
 	if origin == "mcp:agent-chrome-bridge" && closedTabRe.MatchString(msg) {
+		return FailureKey{}, false
+	}
+	if origin == "tool:terminal" && hermesBgRe.MatchString(msg) {
 		return FailureKey{}, false
 	}
 	// REPL wrappers can report a script outcome or repeat a failure the underlying tool already recorded.
