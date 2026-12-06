@@ -698,6 +698,9 @@ var (
 		`this action was denied by the claude code auto mode classifier|` +
 		`command failed due to container (?:sandboxdenied|sandboxerror)|sandbox(?:denied|error):|` +
 		`patch rejected:|approval policy is |the (?:command|tool call|action) (?:was |is )?(?:rejected|denied|blocked) by (?:the )?(?:sandbox|policy|hook))`)
+	// deniedForRe is what Claude Code puts before a refusal of a call a REPL script makes: "Permission denied for
+	// TOOL: ", then the refusal (a hook's, a guard's or its own safety check's).
+	deniedForRe = regexp.MustCompile(`(?i)^permission denied for [a-z_][\w.-]*:\s*`)
 	// deniedCmdRe is Claude Code's deny of a command by a rule: what it ran stays out of the key but its programs.
 	deniedCmdRe = regexp.MustCompile(`(?i)^permission to use (\S+) with command (.*?) has been denied`)
 	// ansiRe is a terminal's escape sequence, which colours a line and is no part of its words.
@@ -1152,6 +1155,13 @@ func failureOf(harness, tool, text, call string) (FailureKey, bool) {
 	if ownerNoRe.MatchString(text) || toolresult.Cancelled(text) {
 		return FailureKey{Origin: declined}, false
 	}
+	// a REPL script's inner call gets any refusal behind "Permission denied for TOOL: ": the refusal is keyed as it
+	// would be without it. Words after it that are no refusal keep it, as a command's own error.
+	if m := deniedForRe.FindStringIndex(text); m != nil {
+		if rest := text[m[1]:]; isRefusal(rest, wrapped) {
+			text = rest
+		}
+	}
 	if text == "" {
 		return FailureKey{}, false
 	}
@@ -1220,6 +1230,13 @@ func failureOf(harness, tool, text, call string) (FailureKey, bool) {
 	}
 	// A tool's error in its own words (a read, an edit, a write the harness refused).
 	return toolKey(tool, "tool:"+slug(tool, 30), text, call)
+}
+
+// isRefusal reports whether text opens as a refusal failureOf keys by its hook, guard or harness: a call that did
+// not run.
+func isRefusal(text string, wrapped bool) bool {
+	return hookRe.MatchString(text) || guardRe.MatchString(text) || (wrapped && deniedRe.MatchString(text)) ||
+		heldRe.MatchString(text) || harnessRe.MatchString(text)
 }
 
 // quotaRe is a provider's own word that the account's usage quota or credit ran out: xAI's spending-limit code and

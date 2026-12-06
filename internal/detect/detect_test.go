@@ -152,6 +152,12 @@ func TestAFailureIsKeyedByItsOriginAndWords(t *testing.T) {
 			"guard:deep-scan-guard:Q reads every disk"},
 		{"claude", "Bash", "Permission denied for Bash: PreToolUse:Bash hook error: the stop rule held this command once, before it ran.\n- a past note",
 			"guard:hook:the stop rule held this command once, before it ran"},
+		// and Claude Code's own safety check behind the same words: the harness's refusal, not a command's error
+		{"claude", "Bash", "Permission denied for Bash: Permission for this command was denied by a built-in Claude Code safety check, not by the user. The check stops removals of a workspace directory. What was flagged: Dangerous rmdir operation detected: '/w/a'",
+			"harness:claude:permission for this command was denied by a built-in claude code safety check,"},
+		// words after it that are no refusal stay a command's error, and a script that is not executable stays one
+		{"claude", "Bash", "Permission denied for Bash: open /w/a/run.sh", "exec:permission denied"},
+		{"claude", "Bash", "Exit code 126 /bin/bash: line 2: ./x.sh: Permission denied", "exec:permission denied"},
 		// the harness's own refusals, by their kind
 		{"claude", "Bash", "This agent is isolated in the worktree /w/a, but this command names git in a form too complex",
 			"harness:claude:this agent is isolated in the worktree P, but this command names git in a form"},
