@@ -677,8 +677,8 @@ func harnessName(h string) string {
 
 var (
 	// hookRe is a hook that blocked a call: Claude Code's "PreToolUse:TOOL hook error: ", then what the hook said.
-	// A call a REPL script makes gets the denial behind "Permission denied for TOOL: ".
-	hookRe = regexp.MustCompile(`(?is)^(?:permission denied for \S+:\s*)?pretooluse:\S+ hook error:\s*(.*)`)
+	// A call a REPL script makes gets the denial behind "Permission denied for TOOL: ", which failureOf strips first.
+	hookRe = regexp.MustCompile(`(?is)^pretooluse:\S+ hook error:\s*(.*)`)
 	// hookNameRe is how a hook's message names it: Claude Code's brackets around the hook's command, or a name of
 	// the hook's own, lower case (a dashed word, or a word and guard or gate). A message's first words that end in a
 	// colon ("Error: ", "Command blocked: ") name no hook.
@@ -700,7 +700,7 @@ var (
 		`patch rejected:|approval policy is |the (?:command|tool call|action) (?:was |is )?(?:rejected|denied|blocked) by (?:the )?(?:sandbox|policy|hook))`)
 	// deniedForRe is what Claude Code puts before a refusal of a call a REPL script makes: "Permission denied for
 	// TOOL: ", then the refusal (a hook's, a guard's or its own safety check's).
-	deniedForRe = regexp.MustCompile(`(?i)^permission denied for [a-z_][\w.-]*:\s*`)
+	deniedForRe = regexp.MustCompile(`(?i)^permission denied for \S+?:\s*`)
 	// deniedCmdRe is Claude Code's deny of a command by a rule: what it ran stays out of the key but its programs.
 	deniedCmdRe = regexp.MustCompile(`(?i)^permission to use (\S+) with command (.*?) has been denied`)
 	// ansiRe is a terminal's escape sequence, which colours a line and is no part of its words.
